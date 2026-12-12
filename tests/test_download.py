@@ -130,7 +130,9 @@ class DownloadBuildTests(unittest.TestCase):
 
         download_build(manifest, ["https://cdn"], self.out, flaky_fetch, retry_delays=(0.1, 0.2))
 
-        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        # Both waits add up to 0.3 s. Older Windows clocks tick every 16 ms or so and can measure
+        # a little less, so only require more than either wait alone.
+        self.assertGreaterEqual(time.monotonic() - started, 0.25)
         self.assertEqual((self.out / "a.txt").read_bytes(), b"0123")
 
     def test_keeps_the_chunks_of_a_failed_download_and_resumes(self):
