@@ -17,8 +17,9 @@ from typing import Any
 
 # Epic's services expect a launcher user agent.
 LAUNCHER_USER_AGENT = "UELauncher/17.0.1-37584233+++Portal+Release-Live Windows/10.0.19043.1.0.64bit"
-# Where each system keeps its trusted root certificates, first match wins. On macOS, the ones it
-# keeps for its own command-line tools. On Linux, the bundle each distribution family installs.
+# Where each system keeps its trusted root certificates, the first that loads wins. On macOS, the
+# ones it keeps for its own command-line tools. On Linux, the bundle each distribution family
+# installs.
 SYSTEM_ROOTS = {
     "darwin": (Path("/etc/ssl/cert.pem"),),
     "linux": (
@@ -31,9 +32,9 @@ SYSTEM_ROOTS = {
 }
 
 
-def system_roots() -> Path | None:
-    """The system's root certificate bundle, or None where there is none to fall back on."""
-    return next((path for path in SYSTEM_ROOTS.get(sys.platform, ()) if path.is_file()), None)
+def system_roots() -> list[Path]:
+    """The system's root certificate bundles that exist, in the order to try them."""
+    return [path for path in SYSTEM_ROOTS.get(sys.platform, ()) if path.is_file()]
 
 
 def system_tls_context() -> ssl.SSLContext | None:
@@ -43,10 +44,11 @@ def system_tls_context() -> ssl.SSLContext | None:
     and the released app trust nothing until certificates are installed for them. The released
     Linux app carries the OpenSSL of the Ubuntu it was built on, which looks only in Ubuntu's
     /usr/lib/ssl, so on other distributions it trusts nothing either. Returns None where urllib's
-    default context already has roots, or the user points OpenSSL at their own.
+    default context already has roots, the user points OpenSSL at their own, or no system bundle
+    loads.
     """
-    roots = system_roots()
-    if roots is None:
+    bundles = system_roots()
+    if not bundles:
         return None
     defaults = ssl.get_default_verify_paths()
     if os.environ.get(defaults.openssl_cafile_env) or os.environ.get(defaults.openssl_capath_env):
@@ -54,8 +56,14 @@ def system_tls_context() -> ssl.SSLContext | None:
     context = ssl.create_default_context()
     if context.cert_store_stats()["x509_ca"]:
         return None
-    context.load_verify_locations(cafile=str(roots))
-    return context
+    for bundle in bundles:
+        try:
+            context.load_verify_locations(cafile=str(bundle))
+        except OSError:
+            # An empty, malformed or unreadable bundle (ssl.SSLError is an OSError): try the next.
+            continue
+        return context
+    return None
 
 
 class HttpError(Exception):

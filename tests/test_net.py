@@ -62,6 +62,25 @@ class SystemRootsTests(unittest.TestCase):
             with self._on(platform):
                 self.assertIsNone(net.system_tls_context())
 
+    def test_skips_a_bundle_that_does_not_load(self):
+        broken = self.missing
+        broken.write_text("")
+        self.context.load_verify_locations.side_effect = [ssl.SSLError("no certificate"), None]
+
+        with self._on("linux"):
+            self.assertIs(net.system_tls_context(), self.context)
+
+        self.assertEqual(
+            self.context.load_verify_locations.call_args_list,
+            [mock.call(cafile=str(broken)), mock.call(cafile=str(self.roots))],
+        )
+
+    def test_keeps_the_default_when_no_bundle_loads(self):
+        self.context.load_verify_locations.side_effect = ssl.SSLError("no certificate")
+
+        with self._on("linux"):
+            self.assertIsNone(net.system_tls_context())
+
     def test_keeps_the_roots_the_user_points_openssl_at(self):
         defaults = ssl.get_default_verify_paths()
         for variable in (defaults.openssl_cafile_env, defaults.openssl_capath_env):
@@ -87,10 +106,10 @@ class SystemRootsTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform in ("darwin", "linux"), "macOS and Linux only")
 class RealSystemRootsTests(unittest.TestCase):
     def test_the_system_has_a_roots_file(self):
-        roots = net.system_roots()
+        bundles = net.system_roots()
 
-        self.assertIsNotNone(roots)
-        context = ssl.create_default_context(cafile=str(roots))
+        self.assertTrue(bundles)
+        context = ssl.create_default_context(cafile=str(bundles[0]))
         self.assertGreater(context.cert_store_stats()["x509_ca"], 0)
 
 

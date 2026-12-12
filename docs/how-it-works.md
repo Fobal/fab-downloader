@@ -11,7 +11,7 @@
 - **Certificates:** if Python's OpenSSL has no trusted root certificates, Fab Downloader uses
   the system's. On macOS (Python from python.org before its *Install Certificates* step, and
   the released app) those are in `/etc/ssl/cert.pem`. On Linux (the released app, whose
-  OpenSSL looks only where Ubuntu keeps them) they are in the first bundle found among
+  OpenSSL looks only where Ubuntu keeps them) they are in the first bundle that loads among
   `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
   `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` and
   `/etc/ssl/cert.pem`. Setting `SSL_CERT_FILE` or `SSL_CERT_DIR` turns this off.
