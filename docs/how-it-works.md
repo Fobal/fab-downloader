@@ -8,9 +8,13 @@
   permissions that let only your user read it, like ssh keys: in
   `~/Library/Application Support/fab-downloader/session.bin` on macOS, and in
   `~/.config/fab-downloader/session.bin` (or under `$XDG_CONFIG_HOME`) on Linux.
-- **Certificates:** on macOS, if Python's OpenSSL has no trusted root certificates (Python from
-  python.org before its *Install Certificates* step, and the released app), Fab Downloader uses
-  the ones macOS keeps in `/etc/ssl/cert.pem`.
+- **Certificates:** if Python's OpenSSL has no trusted root certificates, Fab Downloader uses
+  the system's. On macOS (Python from python.org before its *Install Certificates* step, and
+  the released app) those are in `/etc/ssl/cert.pem`. On Linux (the released app, whose
+  OpenSSL looks only where Ubuntu keeps them) they are in the first bundle found among
+  `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+  `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` and
+  `/etc/ssl/cert.pem`. Setting `SSL_CERT_FILE` or `SSL_CERT_DIR` turns this off.
 - **Clipboard:** Fab Downloader never reads the clipboard. You paste the login page into the
   window yourself, and it signs in only when you click **Sign in**.
 - **Settings:** the window remembers the destination, folder, project, engine and engine

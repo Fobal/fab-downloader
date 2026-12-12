@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.client
 import http.cookiejar
 import json
+import os
 import ssl
 import sys
 import urllib.error
@@ -16,23 +17,44 @@ from typing import Any
 
 # Epic's services expect a launcher user agent.
 LAUNCHER_USER_AGENT = "UELauncher/17.0.1-37584233+++Portal+Release-Live Windows/10.0.19043.1.0.64bit"
-# The trusted root certificates macOS keeps for its own command-line tools.
-MACOS_ROOTS = Path("/etc/ssl/cert.pem")
+# Where each system keeps its trusted root certificates, first match wins. On macOS, the ones it
+# keeps for its own command-line tools. On Linux, the bundle each distribution family installs.
+SYSTEM_ROOTS = {
+    "darwin": (Path("/etc/ssl/cert.pem"),),
+    "linux": (
+        Path("/etc/ssl/certs/ca-certificates.crt"),  # Debian, Ubuntu, Arch, Gentoo
+        Path("/etc/pki/tls/certs/ca-bundle.crt"),  # Fedora, RHEL
+        Path("/etc/ssl/ca-bundle.pem"),  # openSUSE
+        Path("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"),  # CentOS, RHEL 7
+        Path("/etc/ssl/cert.pem"),  # Alpine
+    ),
+}
 
 
-def macos_tls_context() -> ssl.SSLContext | None:
-    """A TLS context that trusts the macOS root certificates, if OpenSSL found no roots itself.
+def system_roots() -> Path | None:
+    """The system's root certificate bundle, or None where there is none to fall back on."""
+    return next((path for path in SYSTEM_ROOTS.get(sys.platform, ()) if path.is_file()), None)
+
+
+def system_tls_context() -> ssl.SSLContext | None:
+    """A TLS context that trusts the system's root certificates, if OpenSSL found no roots itself.
 
     macOS keeps its roots in the Keychain, which OpenSSL cannot read, so Python from python.org
-    and the released app trust nothing until certificates are installed for them. Returns None
-    where urllib's default context already has roots.
+    and the released app trust nothing until certificates are installed for them. The released
+    Linux app carries the OpenSSL of the Ubuntu it was built on, which looks only in Ubuntu's
+    /usr/lib/ssl, so on other distributions it trusts nothing either. Returns None where urllib's
+    default context already has roots, or the user points OpenSSL at their own.
     """
-    if sys.platform != "darwin" or not MACOS_ROOTS.is_file():
+    roots = system_roots()
+    if roots is None:
+        return None
+    defaults = ssl.get_default_verify_paths()
+    if os.environ.get(defaults.openssl_cafile_env) or os.environ.get(defaults.openssl_capath_env):
         return None
     context = ssl.create_default_context()
     if context.cert_store_stats()["x509_ca"]:
         return None
-    context.load_verify_locations(cafile=str(MACOS_ROOTS))
+    context.load_verify_locations(cafile=str(roots))
     return context
 
 
@@ -54,7 +76,7 @@ class HttpClient:
     def __init__(self, timeout: float = 60):
         self._timeout = timeout
         handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
-        context = macos_tls_context()
+        context = system_tls_context()
         if context is not None:
             handlers.append(urllib.request.HTTPSHandler(context=context))
         self._opener = urllib.request.build_opener(*handlers)
