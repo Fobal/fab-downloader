@@ -50,6 +50,10 @@ Items are saved one at a time. While one downloads, select more and click **Add 
 **Status** column shows each item's progress. A failed item does not stop the queue, and
 **Cancel** stops the current item and drops the ones still waiting.
 
+The list remembers its sort order and column widths. Double-click a heading's separator to fit
+that column, right-click a heading to hide or show columns, and rest the pointer on cut-off text
+to read all of it, or on a greyed-out button to see what it is waiting for.
+
 For a project or engine, the **Installed** column lists the plugins Fab Downloader put there.
 **Check for updates** looks for newer builds; install an item again to update it.
 

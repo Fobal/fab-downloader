@@ -58,6 +58,8 @@ _COLUMN_LIMITS = {  # Fitted widths stay in these bounds, in pixels at 96 dpi.
     "title": (200, 520), "seller": (80, 220), "category": (80, 200), "type": (70, 180), "engines": (70, 140), "installed": (90, 260), "status": (90, 200),
 }
 _SORT_ARROWS = (" \u25b2", " \u25bc")  # Ascending, descending.
+_CELL_PADDING = 24  # Pixels at 96 dpi around a cell's text.
+_TIP_DELAY_MS = 500
 
 # The window's light theme.
 _BACKGROUND = "#FFFFFF"
@@ -113,7 +115,10 @@ class App:
         self.session: Session | None = None
         self.project: Project | None = None
         self.items: list[LibraryItem] = []
-        self.sort_column, self.sort_reverse = "title", False
+        sort_column = self.settings.sort_column
+        self.sort_column = sort_column if sort_column in _ALL_COLUMNS else "title"
+        self.sort_reverse = self.settings.sort_descending
+        self.dragging_separator = False
         self.rows: dict[str, LibraryItem] = {}
         self.installed: dict[str, InstalledPlugin] = {}  # By Fab asset id.
         self.updates: dict[str, UpdateStatus] = {}  # By Fab asset id.
@@ -235,6 +240,12 @@ class App:
         self.tree.tag_configure("stripe", background=_HEADER)
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", lambda _: self._item_selected())
+        self.tree.bind("<Button-1>", self._tree_pressed, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._tree_released, add="+")
+        self.tree.bind("<Double-Button-1>", self._tree_double_clicked)
+        for button in ("<Button-2>", "<Control-Button-1>", "<Button-3>") if _MACOS else ("<Button-3>",):
+            self.tree.bind(button, self._show_column_menu, add="+")
+        self.cell_tip = Tooltip(self.tree, self._cell_tip_text)
         scrollbar = ttk.Scrollbar(listing, orient="vertical", command=self.tree.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=partial(_set_scrollbar, scrollbar))
@@ -324,6 +335,8 @@ class App:
         self.cancel_button.grid_remove()
         self.action_button = ttk.Button(status, text="Download", style="Accent.TButton", command=self._start_action)
         self.action_button.grid(row=1, column=2, sticky="ne", padx=(8, 0), pady=(10, 0))
+        # A greyed-out button says what it is waiting for when the pointer rests on it.
+        self.action_tip = Tooltip(self.action_button, lambda _x, _y: self._action_blocker())
 
         footer = ttk.Frame(root, padding=(16, 14, 16, 8))
         footer.grid(row=7, column=0, sticky="ew")
@@ -499,13 +512,33 @@ class App:
 
     def _set_columns(self) -> None:
         """Installed for a project or engine, and Status once something has been queued."""
-        columns = _FOLDER_COLUMNS if self.destination == FOLDER else (*_FOLDER_COLUMNS, "installed")
-        if self.jobs.has_jobs:
-            columns = (*columns, "status")
+        columns = self._available_columns()
+        columns = tuple(c for c in columns if c == "title" or c not in self.settings.hidden_columns)
         if tuple(self.tree["displaycolumns"]) == columns:
             return  # Keep widths the user may have dragged.
         self.tree.configure(displaycolumns=columns)
         self._fit_columns()
+
+    def _available_columns(self) -> tuple[str, ...]:
+        """The columns that fit the destination and queue, hidden ones included."""
+        columns = _FOLDER_COLUMNS if self.destination == FOLDER else (*_FOLDER_COLUMNS, "installed")
+        return (*columns, "status") if self.jobs.has_jobs else columns
+
+    def _scale(self) -> float:
+        return self.root.winfo_fpixels("1i") / 96
+
+    def _content_width(self, column: str) -> int:
+        """The width that shows the column's heading and every cell, within its limits."""
+        style = ttk.Style(self.tree)
+        cell_font = tkfont.nametofont(style.lookup("Treeview", "font") or "TkDefaultFont", root=self.root)
+        heading_font = tkfont.Font(root=self.root, font=style.lookup("Treeview.Heading", "font") or "TkHeadingFont")
+        scale = self._scale()
+        index = _ALL_COLUMNS.index(column)
+        texts = [str(values[index]) for row in self.tree.get_children() if len(values := self.tree.item(row, "values")) > index]
+        heading = heading_font.measure(_HEADINGS[column] + _SORT_ARROWS[0])
+        text = max((cell_font.measure(t) for t in texts), default=0)
+        low, high = (round(limit * scale) for limit in _COLUMN_LIMITS[column])
+        return max(low, min(high, max(heading, text) + round(_CELL_PADDING * scale)))
 
     def _fit_columns(self) -> None:
         """Size each shown column to its heading and text, and give Title what is left.
@@ -517,21 +550,10 @@ class App:
             # Before the list is on screen it has no width to share out; fit again once it is.
             self.tree.bind("<Map>", lambda _: (self.tree.unbind("<Map>"), self._fit_columns()))
         columns = tuple(self.tree["displaycolumns"])
-        style = ttk.Style(self.tree)
-        cell_font = tkfont.nametofont(style.lookup("Treeview", "font") or "TkDefaultFont", root=self.root)
-        heading_font = style.lookup("Treeview.Heading", "font") or "TkHeadingFont"
-        heading_font = tkfont.Font(root=self.root, font=heading_font)
-        scale = self.root.winfo_fpixels("1i") / 96
-        padding = round(24 * scale)
-        rows = [self.tree.item(row, "values") for row in self.tree.get_children()]
-        widths = {}
-        for column in columns:
-            index = _ALL_COLUMNS.index(column)
-            texts = [str(values[index]) for values in rows if len(values) > index]
-            heading = heading_font.measure(_HEADINGS[column] + _SORT_ARROWS[0])
-            text = max((cell_font.measure(t) for t in texts), default=0)
-            low, high = (round(limit * scale) for limit in _COLUMN_LIMITS[column])
-            widths[column] = max(low, min(high, max(heading, text) + padding))
+        scale = self._scale()
+        saved = self.settings.column_widths
+        # A width the user set is kept; the others fit their text.
+        widths = {c: round(saved[c] * scale) if c in saved else self._content_width(c) for c in columns}
         room = self.tree.winfo_width() - sum(width for column, width in widths.items() if column != "title")
         if self.tree.winfo_ismapped():
             # Title takes the rest of the list, down to its least width; the border keeps 2 pixels.
@@ -553,8 +575,118 @@ class App:
             self.sort_reverse = not self.sort_reverse
         else:
             self.sort_column, self.sort_reverse = column, False
+        self.settings.sort_column, self.settings.sort_descending = self.sort_column, self.sort_reverse
+        self._save_settings()
         self._show_sort_arrow()
         self._show_items(fit=False)
+
+    def _tree_pressed(self, event: tk.Event) -> None:
+        self.cell_tip.hide()
+        self.dragging_separator = self.tree.identify_region(event.x, event.y) == "separator"
+
+    def _tree_released(self, _event: tk.Event) -> None:
+        """Remember the widths after a separator is dragged."""
+        if self.dragging_separator:
+            self.dragging_separator = False
+            self._remember_widths(self.tree["displaycolumns"])
+
+    def _remember_widths(self, columns: Any) -> None:
+        # Title and the last column take what is left, so only the others are remembered.
+        shown = tuple(self.tree["displaycolumns"])
+        scale = self._scale()
+        for column in columns:
+            if column not in ("title", shown[-1]):
+                self.settings.column_widths[column] = max(1, round(int(self.tree.column(column, "width")) / scale))
+        self._save_settings()
+
+    def _separator_column(self, x: int) -> str | None:
+        """The column whose right edge is at x."""
+        edge = 0
+        best, distance = None, None
+        for column in self.tree["displaycolumns"]:
+            edge += int(self.tree.column(column, "width"))
+            if distance is None or abs(edge - x) < distance:
+                best, distance = column, abs(edge - x)
+        return best
+
+    def _tree_double_clicked(self, event: tk.Event) -> str | None:
+        """Double-clicking a separator fits the column to its left to its text."""
+        if self.tree.identify_region(event.x, event.y) != "separator":
+            return None
+        column = self._separator_column(event.x)
+        if column and column != tuple(self.tree["displaycolumns"])[-1]:
+            self.tree.column(column, width=self._content_width(column))
+            self._remember_widths((column,))
+        return "break"
+
+    def _show_column_menu(self, event: tk.Event) -> str | None:
+        """Right-clicking a heading lists the columns, to hide or show them."""
+        if self.tree.identify_region(event.x, event.y) != "heading":
+            return None
+        menu = tk.Menu(self.root, tearoff=False)
+        for column in self._available_columns():
+            if column == "title":
+                continue  # Always shown: it is how a row is told apart.
+            shown = tk.BooleanVar(menu, value=column not in self.settings.hidden_columns)
+            menu.add_checkbutton(label=_HEADINGS[column], variable=shown, command=partial(self._toggle_column, column))
+        menu.add_separator()
+        menu.add_command(label="Reset column widths", command=self._reset_widths)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _toggle_column(self, column: str) -> None:
+        hidden = self.settings.hidden_columns
+        if column in hidden:
+            hidden.remove(column)
+        else:
+            hidden.append(column)
+        self._save_settings()
+        self._set_columns()
+
+    def _reset_widths(self) -> None:
+        self.settings.column_widths.clear()
+        self._save_settings()
+        self._fit_columns()
+
+    def _cell_tip_text(self, x: int, y: int) -> str:
+        """A cell's whole text, when the column is too narrow to show it."""
+        row, column = self.tree.identify_row(y), self.tree.identify_column(x)
+        if not row or not column.startswith("#") or column == "#0":
+            return ""
+        shown = tuple(self.tree["displaycolumns"])
+        position = int(column[1:]) - 1
+        if not 0 <= position < len(shown):
+            return ""
+        name = shown[position]
+        values = self.tree.item(row, "values")
+        index = _ALL_COLUMNS.index(name)
+        text = str(values[index]) if len(values) > index else ""
+        font = tkfont.nametofont(ttk.Style(self.tree).lookup("Treeview", "font") or "TkDefaultFont", root=self.root)
+        room = int(self.tree.column(name, "width")) - round(_CELL_PADDING * self._scale() / 2)
+        return text if text and font.measure(text) > room else ""
+
+    def _action_blocker(self) -> str:
+        """Why the action button is greyed out, or nothing when it is not."""
+        if "disabled" not in self.action_button.state():
+            return ""
+        if self.busy and not self.jobs.active:
+            return "Wait for the current task to finish."
+        if self.session is None:
+            return "Sign in first."
+        if not self.selected_items():
+            return "Select an item in the list."
+        if self.destination == FOLDER and not self.folder_var.get().strip():
+            return "Choose a folder to save to."
+        if self.destination == PROJECT and self.project is None:
+            return _PROJECT_HINT
+        if self.destination == ENGINE and self.selected_engine() is None:
+            return _ENGINE_HINT
+        if not self.engine_var.get():
+            return "Pick an engine version."
+        return ""
 
     def _show_sort_arrow(self) -> None:
         for column in _ALL_COLUMNS:
@@ -1113,6 +1245,46 @@ class App:
             if not messagebox.askokcancel(TITLE, message, parent=self.root):
                 return
         self.root.destroy()
+
+
+class Tooltip:
+    """A small note shown when the pointer rests on a widget; text_at(x, y) gives the text, or "" for none."""
+
+    def __init__(self, widget: tk.Widget, text_at: Callable[[int, int], str]):
+        self.widget, self.text_at = widget, text_at
+        self.window: tk.Toplevel | None = None
+        self.text = ""
+        self.pending: str | None = None
+        widget.bind("<Motion>", self._moved, add="+")
+        widget.bind("<Leave>", lambda _: self.hide(), add="+")
+
+    def _moved(self, event: tk.Event) -> None:
+        text = self.text_at(event.x, event.y)
+        if text == self.text and (self.window or self.pending):
+            return  # Still over the same cell: leave the note where it is.
+        self.hide()
+        self.text = text
+        if text:
+            self.pending = self.widget.after(_TIP_DELAY_MS, partial(self.show, event.x_root, event.y_root))
+
+    def show(self, x: int, y: int) -> None:
+        self.pending = None
+        self.window = tk.Toplevel(self.widget)
+        self.window.wm_overrideredirect(True)
+        tk.Label(
+            self.window, text=self.text, background=_BACKGROUND, foreground=_TEXT, relief="solid", borderwidth=1,
+            padx=6, pady=3, justify="left", wraplength=480,
+        ).pack()
+        self.window.wm_geometry(f"+{x + 12}+{y + 18}")
+
+    def hide(self) -> None:
+        if self.pending:
+            self.widget.after_cancel(self.pending)
+            self.pending = None
+        if self.window:
+            self.window.destroy()
+            self.window = None
+        self.text = ""
 
 
 def _job_text(job: Job) -> str:
