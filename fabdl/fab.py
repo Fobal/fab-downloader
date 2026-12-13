@@ -40,6 +40,7 @@ class LibraryItem:
     distribution_method: str
     project_versions: tuple[ProjectVersion, ...]
     seller: str = ""
+    categories: tuple[str, ...] = ()
 
     @property
     def engine_versions(self) -> list[str]:
@@ -89,6 +90,7 @@ def parse_library_item(raw: dict) -> LibraryItem:
         distribution_method=raw.get("distributionMethod") or "",
         project_versions=versions,
         seller=raw.get("seller") or "",
+        categories=tuple(c["name"] for c in raw.get("categories") or () if isinstance(c, dict) and c.get("name")),
     )
 
 

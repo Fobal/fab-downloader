@@ -25,7 +25,7 @@ from typing import Any, Callable
 from . import __version__, auth, workflow
 from .auth import Session, SessionStore
 from .download import DownloadCancelled
-from .fab import LibraryItem, find_items
+from .fab import LibraryItem, engine_sort_key, find_items
 from .jobs import CANCELLED, DONE, FAILED, Job, JobQueue
 from .install import ContentResult, InstalledPlugin, InstallResult, PluginTarget, installed_plugins
 from .manifest import Manifest
@@ -48,11 +48,14 @@ _PER_ITEM = "Per item"  # Shown in the engine version box while several items ar
 _PROJECT_HINT = "Choose your .uproject with the ... button next to Project."
 _ENGINE_HINT = "No Unreal Engine installs were found. Choose an engine folder with the ... button."
 _POLL_MS = 50
-_ALL_COLUMNS = ("title", "seller", "type", "installed", "status")
-_FOLDER_COLUMNS = ("title", "seller", "type")
-_HEADINGS = {"title": "Title", "seller": "Seller", "type": "Type", "installed": "Installed", "status": "Status"}
+_ALL_COLUMNS = ("title", "seller", "category", "type", "engines", "installed", "status")
+_FOLDER_COLUMNS = ("title", "seller", "category", "type", "engines")
+_HEADINGS = {
+    "title": "Title", "seller": "Seller", "category": "Category", "type": "Type", "engines": "Engines",
+    "installed": "Installed", "status": "Status",
+}
 _COLUMN_LIMITS = {  # Fitted widths stay in these bounds, in pixels at 96 dpi.
-    "title": (200, 520), "seller": (80, 220), "type": (70, 180), "installed": (90, 260), "status": (90, 200),
+    "title": (200, 520), "seller": (80, 220), "category": (80, 200), "type": (70, 180), "engines": (70, 140), "installed": (90, 260), "status": (90, 200),
 }
 _SORT_ARROWS = (" \u25b2", " \u25bc")  # Ascending, descending.
 
@@ -532,7 +535,15 @@ class App:
         room = self.tree.winfo_width() - sum(width for column, width in widths.items() if column != "title")
         if self.tree.winfo_ismapped():
             # Title takes the rest of the list, down to its least width; the border keeps 2 pixels.
-            widths["title"] = max(round(_COLUMN_LIMITS["title"][0] * scale), room - 2)
+            title_low = round(_COLUMN_LIMITS["title"][0] * scale)
+            widths["title"] = max(title_low, room - 2)
+            # Still too wide: take the excess from the other columns, each down to its least width.
+            excess = sum(widths.values()) - (self.tree.winfo_width() - 2)
+            slack = {c: widths[c] - round(_COLUMN_LIMITS[c][0] * scale) for c in columns if c != "title"}
+            total = sum(slack.values())
+            if excess > 0 and total > 0:
+                for column, spare in slack.items():
+                    widths[column] -= min(spare, -(-excess * spare // total))
         for column in columns:
             self.tree.column(column, width=widths[column], stretch=column == columns[-1])
 
@@ -685,7 +696,10 @@ class App:
         rows = []
         for item in visible:
             job = self.jobs.latest(item.asset_id)
-            values = (item.title, item.seller, _type_text(item), self._installed_text(item), _job_text(job) if job else "")
+            values = (
+                item.title, item.seller, ", ".join(item.categories), _type_text(item), _engines_text(item),
+                self._installed_text(item), _job_text(job) if job else "",
+            )
             rows.append((values, item))
         rows = _sorted_rows(rows, _ALL_COLUMNS.index(self.sort_column), self.sort_reverse)
         for index, (values, item) in enumerate(rows):
@@ -1145,10 +1159,23 @@ def _search(items: list[LibraryItem], search: str) -> list[LibraryItem]:
     return [item for item in items if item.asset_id in found or needle in item.seller.casefold()]
 
 
+def _engines_text(item: LibraryItem) -> str:
+    """UE_5.1 to UE_5.4 reads as 5.1-5.4; one version as 5.3."""
+    versions = [version.removeprefix("UE_") for version in item.engine_versions]
+    if not versions:
+        return ""
+    return versions[0] if len(versions) == 1 else f"{versions[0]}\u2013{versions[-1]}"
+
+
 def _sorted_rows(rows: list[tuple[tuple[str, ...], Any]], index: int, reverse: bool) -> list:
-    """Order rows by one column, ties by title; empty cells go last whichever way it is sorted."""
+    """Order rows by one column, ties by title; empty cells go last whichever way it is sorted.
+
+    Engines sort by the newest version, as numbers, so 5.10 comes after 5.9.
+    """
     def key(row):
-        values = row[0]
+        values, item = row
+        if _ALL_COLUMNS[index] == "engines" and isinstance(item, LibraryItem) and item.engine_versions:
+            return (engine_sort_key(item.engine_versions[-1]), values[0].casefold())
         return (values[index].casefold(), values[0].casefold())
 
     filled = sorted((row for row in rows if row[0][index]), key=key, reverse=reverse)
