@@ -39,8 +39,18 @@ class ParseAuthorizationCodeTests(unittest.TestCase):
 
         self.assertEqual(parse_authorization_code(page), "abc123")
 
+    def test_accepts_other_copies_of_the_page(self):
+        code = "0123456789abcdef0123456789abcdef"
+        viewer = f'warning\t"Do not share"\nredirectUrl\t"https://x?code={code}"\nauthorizationCode\t"{code}"\nsid\tnull'
+        cut_off = f'{{"warning":"Do not share","authorizationCode":"{code}","exchangeCode":nu'
+        pretty = f'{{\n  "authorizationCode": "{code}",\n}}'  # Not valid JSON: trailing comma.
+
+        for text in (viewer, cut_off, pretty):
+            with self.subTest(text=text):
+                self.assertEqual(parse_authorization_code(text), code)
+
     def test_rejects_anything_else(self):
-        for text in ["", '{"authorizationCode": null}', "{broken", "two words", "[]"]:
+        for text in ["", '{"authorizationCode": null}', "authorizationCode\tnull", "{broken", "two words", "[]"]:
             with self.subTest(text=text), self.assertRaises(AuthError):
                 parse_authorization_code(text)
 
