@@ -44,6 +44,7 @@ _COPY_PAGE_KEYS = "⌘A, ⌘C" if _MACOS else "Ctrl+A, Ctrl+C"
 _HAND_CURSOR = "pointinghand" if _MACOS else "hand2"  # The native pointing hand on macOS.
 FOLDER, PROJECT, ENGINE = "folder", "project", "engine"
 _ACTION_LABELS = {FOLDER: "Download", PROJECT: "Add to project", ENGINE: "Install to engine"}
+_PER_ITEM = "Per item"  # Shown in the engine version box while several items are selected.
 _PROJECT_HINT = "Choose your .uproject with the ... button next to Project."
 _ENGINE_HINT = "No Unreal Engine installs were found. Choose an engine folder with the ... button."
 _POLL_MS = 50
@@ -218,7 +219,7 @@ class App:
         listing.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(10, 0))
         listing.columnconfigure(0, weight=1)
         listing.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(listing, columns=_ALL_COLUMNS, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(listing, columns=_ALL_COLUMNS, show="headings", selectmode="extended")
         for column, heading, stretch in (
             ("title", "Title", True), ("type", "Type", False), ("installed", "Installed", True), ("status", "Status", False),
         ):
@@ -625,7 +626,7 @@ class App:
         return f"{len(self.items)} items with Unreal Engine builds."
 
     def _show_items(self) -> None:
-        selected = self.selected_item()
+        selected = {item.asset_id for item in self.selected_items()}
         search = self.search_var.get().strip()
         visible = find_items(self.items, search) if search else self.items
         self.tree.delete(*self.tree.get_children())
@@ -636,8 +637,8 @@ class App:
             row = self.tree.insert("", "end", values=values, tags=("stripe",) if index % 2 else ())
             self.rows[row] = item
             self.row_ids[item.asset_id] = row
-            if item == selected:
-                self.tree.selection_set(row)
+            if item.asset_id in selected:
+                self.tree.selection_add(row)
         self._item_selected()
 
     def _installed_text(self, item: LibraryItem) -> str:
@@ -648,9 +649,13 @@ class App:
         version = plugin.record.engine_version
         return f"{version} - {status.describe()}" if status else version
 
+    def selected_items(self) -> list[LibraryItem]:
+        return [self.rows[row] for row in self.tree.selection() if row in self.rows]
+
     def selected_item(self) -> LibraryItem | None:
-        selection = self.tree.selection()
-        return self.rows.get(selection[0]) if selection else None
+        """The selected item when exactly one is selected."""
+        items = self.selected_items()
+        return items[0] if len(items) == 1 else None
 
     def _item_selected(self) -> None:
         item = self.selected_item()
@@ -658,7 +663,8 @@ class App:
         self.engine_box.configure(values=versions)
         # Keep the engine picked for this item when the list is redrawn; pick a default for a new item.
         if item is None:
-            self.engine_var.set("")
+            # With several items selected, each gets its default version, as for a new item.
+            self.engine_var.set(_PER_ITEM if self.selected_items() else "")
         elif item.asset_id != self.engine_item_id or self.engine_var.get() not in versions:
             self.engine_var.set(default_engine(versions, self._preferred_engine()))
         self.engine_item_id = item.asset_id if item else None
@@ -681,27 +687,65 @@ class App:
     # Download, install and updates
 
     def _start_action(self) -> None:
-        """Queue the selected item for the destination; it starts at once when nothing else runs."""
-        item, engine = self.selected_item(), self.engine_var.get()
-        version = item.version_for(engine) if item else None
-        if (self.busy and not self.jobs.active) or self.session is None or item is None or version is None:
+        """Queue the selected items for the destination; the first starts at once when nothing else runs."""
+        items = self.selected_items()
+        if (self.busy and not self.jobs.active) or self.session is None or not items:
             return
+        preferred = self._preferred_engine()
+        picks = []
+        for item in items:
+            engine = self.engine_var.get() if len(items) == 1 else default_engine(item.engine_versions, preferred)
+            version = item.version_for(engine)
+            if version is not None:
+                picks.append((item, engine, version))
+        target = self._target_engine()
+        if target is not None:
+            mismatched = [(item, engine) for item, engine, _ in picks if engine != target[0]]
+            if mismatched and not self._confirm_engines(mismatched, *target):
+                picks = [pick for pick in picks if (pick[0], pick[1]) not in mismatched]
         prepare = {FOLDER: self._folder_job, PROJECT: self._project_job, ENGINE: self._engine_job}[self.destination]
-        job, problem = prepare(item, engine, version)
-        if job is None:
+        added, problems = [], []
+        for item, engine, version in picks:
+            job, problem = prepare(item, engine, version)
+            if job is not None and not self.jobs.add(job):
+                problem = f"{item.title} ({engine}) is already in the queue."
+            elif job is not None:
+                added.append(job)
             if problem:
-                messagebox.showerror(TITLE, problem, parent=self.root)
-            return
-        if not self.jobs.add(job):
-            messagebox.showerror(TITLE, f"{item.title} ({engine}) is already in the queue.", parent=self.root)
-            return
-        self._set_columns()
-        self._show_job(job)
-        if self.jobs.current is None:
-            self._start_next()
-        else:
-            self._show_job_text()
-            self._update_controls()
+                problems.append(problem)
+        if added:
+            self._set_columns()
+            for job in added:
+                self._show_job(job)
+            if self.jobs.current is None:
+                self._start_next()
+            else:
+                self._show_job_text()
+                self._update_controls()
+        if problems:
+            messagebox.showerror(TITLE, "\n".join(problems), parent=self.root)
+
+    def _target_engine(self) -> tuple[str, str] | None:
+        """The engine version a project or engine destination uses, and how to name it."""
+        engine = self.selected_engine()
+        if self.destination == PROJECT and self.project:
+            return self.project.engine.version, self.project.name
+        if self.destination == ENGINE and engine:
+            return engine.version, f"the engine at {engine.root}"
+        return None
+
+    def _confirm_engines(self, mismatched: list[tuple[LibraryItem, str]], target_version: str, target_name: str) -> bool:
+        """Ask once before installing builds made for another engine version."""
+        if len(mismatched) == 1:
+            item, build_version = mismatched[0]
+            return self._confirm_engine(item, build_version, target_version, target_name)
+        lines = "\n".join(f"{item.title} ({build_version})" for item, build_version in mismatched)
+        return messagebox.askyesno(
+            TITLE,
+            f"{target_name} uses {target_version}, but these builds are for another version:\n\n{lines}\n\n"
+            "They may not compile. Install them anyway? No queues only the matching builds.",
+            parent=self.root,
+        )
 
     def _folder_job(self, item: LibraryItem, engine: str, version: Any) -> tuple[Job | None, str]:
         folder = self.folder_var.get().strip()
@@ -721,7 +765,7 @@ class App:
 
     def _project_job(self, item: LibraryItem, engine: str, version: Any) -> tuple[Job | None, str]:
         project = self.project
-        if project is None or not self._confirm_engine(item, engine, project.engine.version, project.name):
+        if project is None:
             return None, ""
 
         def work(session: Session, callbacks: dict[str, Any]) -> InstallResult | ContentResult:
@@ -732,7 +776,7 @@ class App:
 
     def _engine_job(self, item: LibraryItem, engine: str, version: Any) -> tuple[Job | None, str]:
         target = self.selected_engine()
-        if target is None or not self._confirm_engine(item, engine, target.version, f"the engine at {target.root}"):
+        if target is None:
             return None, ""
 
         def work(session: Session, callbacks: dict[str, Any]) -> InstallResult:
@@ -816,6 +860,8 @@ class App:
         if done:
             self.progress.configure(value=1, maximum=1)
             self.open_button.grid()
+        else:
+            self.progress.configure(value=0, maximum=1)
         if failed:
             lines = [f"{job.title} ({job.engine}): {job.error}" for job in failed]
             messagebox.showerror(TITLE, "These could not be saved:\n\n" + "\n".join(lines), parent=self.root)
@@ -940,6 +986,7 @@ class App:
         idle = not self.busy
         signed_in = self.session is not None
         destination = self.destination
+        selected = len(self.selected_items())
         has_item = self.selected_item() is not None
         destination_ready = {
             FOLDER: bool(self.folder_var.get().strip()),
@@ -968,11 +1015,19 @@ class App:
         can_queue = idle or self.jobs.active
         _enable(
             self.action_button,
-            can_queue and signed_in and has_item and bool(self.engine_var.get()) and destination_ready,
+            can_queue and signed_in and destination_ready and (selected > 1 or has_item and bool(self.engine_var.get())),
         )
-        self.action_button.configure(text="Add to queue" if self.jobs.active else _ACTION_LABELS[destination])
+        self.action_button.configure(text=self._action_label(selected))
         _enable(self.cancel_button, self.stop_event is not None and not self.stop_event.is_set())
         self.engine_box.configure(state="readonly" if can_queue and has_item else "disabled")
+
+    def _action_label(self, selected: int) -> str:
+        if self.jobs.active:
+            return f"Add {selected} to queue" if selected > 1 else "Add to queue"
+        if selected > 1:
+            return {FOLDER: f"Download {selected} items", PROJECT: f"Add {selected} to project",
+                    ENGINE: f"Install {selected} to engine"}[self.destination]
+        return _ACTION_LABELS[self.destination]
 
     def _close(self) -> None:
         if self.busy:

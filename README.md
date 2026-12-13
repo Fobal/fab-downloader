@@ -31,7 +31,8 @@ Download Fab Marketplace assets you own for any engine version without Epic Game
 1. Click **Open Epic login** and sign in. The page then shows JSON text: copy the whole page
    (Ctrl+A, Ctrl+C, or ⌘A, ⌘C on macOS) or just the `authorizationCode` value, paste it into the
    window and click **Sign in**.
-2. Search your library, select an item and pick an engine version.
+2. Search your library, select an item and pick an engine version. Ctrl+click or Shift+click
+   (⌘-click on macOS) selects several items; each then gets its default engine version.
 3. Under **Save to**, choose a destination:
    - **Folder** (recommended): **Download** saves the build to `<folder>\<title> <engine>`.
    - **Project:** pick a `.uproject`. **Add to project** puts a code plugin in `Plugins` or
@@ -43,6 +44,10 @@ Anything that gets replaced is backed up to the project's or engine's `Saved` fo
 Windows nothing changes if the Unreal Editor has the files open; on macOS and Linux the files
 are replaced anyway, so close the editor first. The `.uproject` is never edited; if a plugin
 needs enabling, you are told to do it in **Edit > Plugins**.
+
+Items are saved one at a time. While one downloads, select more and click **Add to queue**; the
+**Status** column shows each item's progress. A failed item does not stop the queue, and
+**Cancel** stops the current item and drops the ones still waiting.
 
 For a project or engine, the **Installed** column lists the plugins Fab Downloader put there.
 **Check for updates** looks for newer builds; install an item again to update it.

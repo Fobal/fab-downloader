@@ -613,6 +613,7 @@ class QueueTests(AppTestCase):
         self.assertEqual(self.tasks, [], "nothing else started")
         self.assertEqual(self.calls, ["Flow Graph"])
         self.assertEqual(app.status_var.get(), "0 of 2 done, 2 cancelled.")
+        self.assertEqual(app.progress["value"], 0, "nothing was saved")
         self.assertEqual(self.errors, [])
         self.assertEqual(app.action_button["text"], "Download")
 
@@ -638,6 +639,90 @@ class QueueTests(AppTestCase):
             app._close()
 
         self.assertIn("still running and 1 more is queued", ask.call_args.args[1])
+
+
+class MultiSelectTests(AppTestCase):
+    def _select_all(self, app):
+        app.tree.winfo_id()  # See _select.
+        app.tree.selection_set(app.tree.get_children())
+        self.root.update()
+
+    def test_downloads_every_selected_item_with_its_default_engine(self):
+        app = self._signed_in_app()
+        app.folder_var.set(str(self.temp))
+        self.assertEqual(str(app.tree["selectmode"]), "extended", "Ctrl+click and Shift+click add to the selection")
+        self._select_all(app)
+        self.assertEqual(app.action_button["text"], "Download 2 items")
+        self.assertEqual(app.engine_var.get(), "Per item")
+        self.assertEqual(str(app.engine_box["state"]), "disabled")
+        calls = []
+
+        def fake_download(http, session, item, version, target, *, on_manifest, report, stop):
+            calls.append((item.title, version.artifact_id, target))
+            return [target / "Content" / "A.uasset"]
+
+        with mock.patch.object(gui.workflow, "download_item", side_effect=fake_download):
+            app._start_action()
+            self._settle(app)
+
+        self.assertEqual(calls, [
+            ("Flow Graph", "a1-UE_5.3", self.temp / "Flow Graph UE_5.3"),
+            ("Logic Driver", "a2-UE_5.2", self.temp / "Logic Driver UE_5.2"),
+        ])
+        self.assertEqual(app.status_var.get(), "2 of 2 done.")
+        self.assertEqual([values[3] for values in self._rows(app)], ["Done", "Done"])
+
+    def test_keeps_the_selection_when_the_list_is_redrawn(self):
+        app = self._signed_in_app()
+        self._select_all(app)
+
+        app.search_var.set("o")  # Both titles contain it.
+        self.root.update()
+
+        self.assertEqual([item.title for item in app.selected_items()], ["Flow Graph", "Logic Driver"])
+
+    def test_queues_the_rest_when_one_output_folder_exists(self):
+        app = self._signed_in_app()
+        app.folder_var.set(str(self.temp))
+        (self.temp / "Flow Graph UE_5.3").mkdir()
+        self._select_all(app)
+
+        with mock.patch.object(gui.workflow, "download_item", return_value=[]) as download_item:
+            app._start_action()
+            self._settle(app)
+
+        self.assertEqual([c.args[2].title for c in download_item.call_args_list], ["Logic Driver"])
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("Flow Graph UE_5.3 already exists", self.errors[0])
+
+    def test_asks_once_about_builds_for_another_engine(self):
+        make_project(self.temp / "UE58", version=(5, 8))
+        engine = read_engine(self.temp / "UE58")
+        app = self._signed_in_app([engine])
+        self._switch(app, ENGINE)
+        self._select_all(app)
+        self.assertEqual(app.action_button["text"], "Install 2 to engine")
+
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=False) as ask, \
+                mock.patch.object(gui.workflow, "install_to_engine") as install:
+            app._start_action()
+            self._settle(app)
+
+        ask.assert_called_once()
+        self.assertIn("Flow Graph (UE_5.3)\nLogic Driver (UE_5.2)", ask.call_args.args[1])
+        install.assert_not_called()
+
+    def test_declining_one_mismatch_queues_the_matching_builds(self):
+        app = self._project_app()  # The project uses UE_5.3, which only Flow Graph has.
+        self._select_all(app)
+
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=False) as ask, \
+                mock.patch.object(gui.workflow, "add_to_project", return_value=ContentResult(app.project, [], 0, None, 0)) as add:
+            app._start_action()
+            self._settle(app)
+
+        self.assertIn("Logic Driver", ask.call_args.args[1])
+        self.assertEqual([c.args[2].title for c in add.call_args_list], ["Flow Graph"])
 
 
 class EngineDestinationTests(AppTestCase):
