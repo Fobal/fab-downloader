@@ -607,15 +607,21 @@ PAGE = f'{{"warning":"Do not share","redirectUrl":"https://x","authorizationCode
 
 
 class EditingTests(AppTestCase):
+    def setUp(self):
+        super().setUp()
+        # Tk's paste reads the clipboard through ::tk::GetSelection; answer from a variable instead,
+        # so the tests never touch the real clipboard.
+        self.root.tk.eval("proc ::tk::GetSelection {w sel} {return $::test_clipboard}")
+
     def _paste(self, app, text):
         """Paste as the user does; Tk's own binding reads the clipboard, not the app."""
-        self.root.clipboard_clear()
-        if text:
-            self.root.clipboard_append(text)
+        self.root.tk.globalsetvar("test_clipboard", text)
+        app.code_entry.winfo_id()  # See _select: hidden widgets need a native window for virtual events.
         app.code_entry.event_generate("<<Paste>>")
         self.root.update_idletasks()
 
     def _open_menu(self, app, widget):
+        widget.winfo_id()  # See _paste.
         popup = self._patch(app.entry_menu, "tk_popup")
         app._show_entry_menu(mock.Mock(widget=widget, x_root=10, y_root=20))
         popup.assert_called_once_with(10, 20)
