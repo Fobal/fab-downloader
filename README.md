@@ -39,6 +39,8 @@ Download Fab Marketplace assets you own for any engine version without Epic Game
    - **Engine:** pick a detected engine, or browse to one. **Install to engine** puts a code
      plugin in `Engine\Plugins\Marketplace`.
 
+After you sign in, the code field shows just the code; pasting again replaces it.
+
 Anything that gets replaced is backed up to the project's or engine's `Saved` folder first. On
 Windows nothing changes if the Unreal Editor has the files open; on macOS and Linux the files
 are replaced anyway, so close the editor first. The `.uproject` is never edited; if a plugin

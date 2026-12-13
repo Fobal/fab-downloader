@@ -602,6 +602,107 @@ class ClipboardTests(AppTestCase):
         clipboard.assert_not_called()
 
 
+CODE = "0123456789abcdef0123456789abcdef"
+PAGE = f'{{"warning":"Do not share","redirectUrl":"https://x","authorizationCode":"{CODE}","sid":null}}'
+
+
+class EditingTests(AppTestCase):
+    def setUp(self):
+        super().setUp()
+        # Tk's paste reads the clipboard through ::tk::GetSelection; answer from a variable instead,
+        # so the tests never touch the real clipboard.
+        self.root.tk.eval("proc ::tk::GetSelection {w sel} {return $::test_clipboard}")
+
+    def _paste(self, app, text):
+        """Paste as the user does; Tk's own binding reads the clipboard, not the app."""
+        self.root.tk.globalsetvar("test_clipboard", text)
+        app.code_entry.winfo_id()  # See _select: hidden widgets need a native window for virtual events.
+        app.code_entry.event_generate("<<Paste>>")
+        self.root.update_idletasks()
+
+    def _open_menu(self, app, widget):
+        widget.winfo_id()  # See _paste.
+        popup = self._patch(app.entry_menu, "tk_popup")
+        app._show_entry_menu(mock.Mock(widget=widget, x_root=10, y_root=20))
+        popup.assert_called_once_with(10, 20)
+
+    def _menu_state(self, app, label):
+        return str(app.entry_menu.entrycget(label, "state"))
+
+    def test_pasting_the_page_replaces_the_field_with_its_code(self):
+        app = self._app(FakeHttp(), MemoryStore())
+        app.code_var.set("an earlier paste")
+        app.code_entry.icursor(0)
+
+        self._paste(app, PAGE)
+
+        self.assertEqual(app.code_var.get(), CODE)
+        self.assertEqual(app.code_entry.index("insert"), len(CODE))
+
+    def test_pasting_other_text_replaces_the_field_and_sign_in_explains(self):
+        app = self._app(FakeHttp(), MemoryStore())
+        app.code_var.set(CODE)
+
+        self._paste(app, "two words")
+        self.assertEqual(app.code_var.get(), "two words")
+
+        app._sign_in()
+        self._settle(app)
+        self.assertIn("authorizationCode", self.errors[0])
+
+    def test_the_app_never_reads_the_clipboard_itself(self):
+        app = self._app(FakeHttp(), MemoryStore())
+        clipboard = self._patch(self.root, "clipboard_get")
+
+        self._paste(app, PAGE)
+
+        self.assertEqual(app.code_var.get(), CODE)
+        clipboard.assert_not_called()
+
+    def test_ctrl_a_selects_all_on_linux(self):
+        self._app(FakeHttp(), MemoryStore())
+        if self.root.tk.call("tk", "windowingsystem") != "x11":
+            self.skipTest("Tk's own Ctrl+A applies outside X11")
+
+        self.assertIn("<Control-Key-a>", self.root.event_info("<<SelectAll>>"))
+        self.assertNotIn("<Control-Key-a>", self.root.event_info("<<LineStart>>"))
+        self.assertIn("<Key-Home>", self.root.event_info("<<LineStart>>"))
+
+    def test_right_click_menu_edits_the_field(self):
+        app = self._app(FakeHttp(), MemoryStore())
+        app.code_var.set(CODE)
+
+        self._open_menu(app, app.code_entry)
+        self.assertEqual(self._menu_state(app, "Cut"), "disabled", "nothing selected")
+        self.assertEqual(self._menu_state(app, "Paste"), "normal")
+
+        app.entry_menu.invoke("Select all")
+        self.assertTrue(app.code_entry.selection_present())
+
+        self._open_menu(app, app.code_entry)
+        self.assertEqual(self._menu_state(app, "Cut"), "normal")
+        self.assertEqual(self._menu_state(app, "Copy"), "normal")
+
+    def test_right_click_menu_only_copies_from_a_read_only_field(self):
+        app = self._project_app()
+        app.project_entry.selection_range(0, "end")
+
+        self._open_menu(app, app.project_entry)
+
+        self.assertEqual(self._menu_state(app, "Copy"), "normal")
+        self.assertEqual(self._menu_state(app, "Cut"), "disabled")
+        self.assertEqual(self._menu_state(app, "Paste"), "disabled")
+
+    def test_no_menu_on_a_disabled_field(self):
+        app = self._signed_in_app()
+        self.assertFalse(self._enabled(app.project_entry), "Folder is the destination")
+        popup = self._patch(app.entry_menu, "tk_popup")
+
+        app._show_entry_menu(mock.Mock(widget=app.project_entry, x_root=0, y_root=0))
+
+        popup.assert_not_called()
+
+
 class DestinationClickTests(AppTestCase):
     def test_clicking_the_project_field_picks_a_project(self):
         uproject = make_project(self.temp / "engine")
