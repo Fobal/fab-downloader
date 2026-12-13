@@ -93,6 +93,15 @@ def default_engine(versions: list[str], preferred: str | None) -> str:
     return preferred if preferred in versions else versions[-1]
 
 
+def fallback_engine(versions: list[str], picked: str) -> str | None:
+    """The picked version, or else the newest one before it; None when every build is newer.
+
+    Content saved in a newer engine can't be opened in an older one, so a newer build is no substitute.
+    """
+    older = [version for version in versions if engine_sort_key(version) <= engine_sort_key(picked)]
+    return older[-1] if older else None
+
+
 def engine_versions_of(items: list[LibraryItem]) -> list[str]:
     """Every engine version that at least one of the items has a build for, oldest first."""
     return sorted({version for item in items for version in item.engine_versions}, key=engine_sort_key)
@@ -942,18 +951,25 @@ class App:
             self.settings.engine_version = self.engine_var.get()
             self._save_settings()
 
-    def _engine_for(self, item: LibraryItem) -> str:
-        """The picked engine version, or the item's newest when it has no build for that one."""
-        return default_engine(item.engine_versions, self.engine_var.get())
+    def _engine_for(self, item: LibraryItem) -> str | None:
+        """The engine version to get the item for; None when it only has builds newer than the picked one."""
+        return fallback_engine(item.engine_versions, self.engine_var.get())
 
     def _engine_tip_text(self) -> str:
-        """Say how many selected items have no build for the picked version, as they get another one."""
+        """Say how many selected items get an older build than the picked one, and how many are skipped."""
         picked = self.engine_var.get()
-        items = self.selected_items()
-        missing = sum(picked not in item.engine_versions for item in items)
-        if not picked or not missing:
+        if not picked:
             return ""
-        return f"{missing} of the {len(items)} selected items have no {picked} build. Each of them gets its newest build."
+        items = self.selected_items()
+        engines = [self._engine_for(item) for item in items]
+        older = sum(engine not in (picked, None) for engine in engines)
+        skipped = engines.count(None)
+        lines = []
+        if older:
+            lines.append(f"No {picked} build, so the newest older one is used: {older} of the {len(items)} selected items.")
+        if skipped:
+            lines.append(f"Only builds newer than {picked}, so skipped: {skipped} of the {len(items)} selected items.")
+        return "\n".join(lines)
 
     # Download, install and updates
 
@@ -962,12 +978,14 @@ class App:
         items = self.selected_items()
         if (self.busy and not self.jobs.active) or self.session is None or not items:
             return
-        picks = []
+        picks, too_new = [], []
         for item in items:
             engine = self._engine_for(item)
-            version = item.version_for(engine)
+            version = item.version_for(engine) if engine else None
             if version is not None:
                 picks.append((item, engine, version))
+            else:
+                too_new.append(item.title)
         target = self._target_engine()
         if target is not None:
             mismatched = [(item, engine) for item, engine, _ in picks if engine != target[0]]
@@ -975,6 +993,10 @@ class App:
                 picks = [pick for pick in picks if (pick[0], pick[1]) not in mismatched]
         prepare = {FOLDER: self._folder_job, PROJECT: self._project_job, ENGINE: self._engine_job}[self.destination]
         added, problems = [], []
+        if too_new:
+            problems.append(
+                f"Skipped, as they only have builds newer than {self.engine_var.get()}:\n" + "\n".join(too_new) + "\n"
+            )
         for item, engine, version in picks:
             job, problem = prepare(item, engine, version)
             if job is not None and not self.jobs.add(job):

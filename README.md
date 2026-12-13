@@ -33,7 +33,8 @@ Download Fab Marketplace assets you own for any engine version without Epic Game
    window and click **Sign in**.
 2. Search your library by title or seller, select an item and pick an engine version. Ctrl+click
    or Shift+click (⌘-click on macOS) selects several items; the engine version you pick then
-   applies to all of them, and an item with no build for it gets its newest build instead. Click
+   applies to all of them. An item with no build for it gets its newest older build, and one with
+   only newer builds is skipped, as content saved in a newer engine won't open in an older one. Click
    a column heading to sort by it; click it again to reverse the order.
 3. Under **Save to**, choose a destination:
    - **Folder** (recommended): **Download** saves the build to `<folder>\<title> <engine>`.

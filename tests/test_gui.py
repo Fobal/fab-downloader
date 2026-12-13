@@ -10,7 +10,7 @@ from unittest import mock
 from fabdl import gui
 from fabdl.download import DownloadCancelled
 from fabdl.fab import LibraryItem, ProjectVersion
-from fabdl.gui import ENGINE, FOLDER, PROJECT, App, default_engine
+from fabdl.gui import ENGINE, FOLDER, PROJECT, App, default_engine, fallback_engine
 from fabdl.install import RECORD_FILE, ContentResult, InstalledPlugin, InstallRecord, InstallResult, PluginTarget
 from fabdl.manifest import Manifest
 from fabdl.project import read_engine
@@ -53,6 +53,18 @@ class DefaultEngineTests(unittest.TestCase):
     def test_falls_back_to_the_newest(self):
         self.assertEqual(default_engine(["UE_5.2", "UE_5.3"], "UE_4.27"), "UE_5.3")
         self.assertEqual(default_engine(["UE_5.2", "UE_5.3"], None), "UE_5.3")
+
+
+class FallbackEngineTests(unittest.TestCase):
+    def test_keeps_the_picked_version_when_available(self):
+        self.assertEqual(fallback_engine(["UE_5.2", "UE_5.3"], "UE_5.2"), "UE_5.2")
+
+    def test_falls_back_to_the_newest_older_version(self):
+        self.assertEqual(fallback_engine(["UE_4.27", "UE_5.1", "UE_5.8"], "UE_5.4"), "UE_5.1")
+        self.assertEqual(fallback_engine(["UE_5.9", "UE_5.10"], "UE_5.11"), "UE_5.10", "compared as numbers")
+
+    def test_none_when_every_build_is_newer(self):
+        self.assertIsNone(fallback_engine(["UE_5.5", "UE_5.8"], "UE_5.4"))
 
 
 class AppTestCase(unittest.TestCase):
@@ -746,7 +758,9 @@ class MultiSelectTests(AppTestCase):
         self.assertEqual(list(app.engine_box["values"]), ["UE_5.1", "UE_5.2", "UE_5.3"], "every version either has")
         self.assertEqual(app.engine_var.get(), "UE_5.3")
         self.assertEqual(str(app.engine_box["state"]), "readonly")
-        self.assertIn("1 of the 2 selected items have no UE_5.3 build", app._engine_tip_text())
+        self.assertEqual(
+            app._engine_tip_text(), "No UE_5.3 build, so the newest older one is used: 1 of the 2 selected items."
+        )
         calls = []
 
         def fake_download(http, session, item, version, target, *, on_manifest, report, stop):
@@ -764,13 +778,16 @@ class MultiSelectTests(AppTestCase):
         self.assertEqual(app.status_var.get(), "2 of 2 done.")
         self.assertEqual([values[6] for values in self._rows(app)], ["Done · UE_5.3", "Done · UE_5.2"])
 
-    def test_downloads_the_picked_engine_for_every_selected_item_that_has_it(self):
+    def test_skips_selected_items_that_only_have_newer_builds(self):
         app = self._signed_in_app()
         app.folder_var.set(str(self.temp))
         self._select_all(app)
-        app.engine_var.set("UE_5.1")  # Only Logic Driver has it.
+        app.engine_var.set("UE_5.1")  # Only Logic Driver has it; Flow Graph starts at UE_5.2.
         app._engine_selected()
         self.assertEqual(Settings.load(self.settings_path).engine_version, "UE_5.1")
+        self.assertEqual(
+            app._engine_tip_text(), "Only builds newer than UE_5.1, so skipped: 1 of the 2 selected items."
+        )
 
         with mock.patch.object(gui.workflow, "download_item", return_value=[]) as download_item:
             app._start_action()
@@ -778,8 +795,10 @@ class MultiSelectTests(AppTestCase):
 
         self.assertEqual(
             [(c.args[2].title, c.args[3].artifact_id) for c in download_item.call_args_list],
-            [("Flow Graph", "a1-UE_5.3"), ("Logic Driver", "a2-UE_5.1")],
+            [("Logic Driver", "a2-UE_5.1")],
         )
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("only have builds newer than UE_5.1:\nFlow Graph", self.errors[0])
 
     def test_no_note_when_every_selected_item_has_the_picked_engine(self):
         app = self._signed_in_app()
