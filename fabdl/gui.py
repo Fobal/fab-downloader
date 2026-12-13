@@ -168,8 +168,9 @@ class App:
         for label, event in (("Cut", "<<Cut>>"), ("Copy", "<<Copy>>"), ("Paste", "<<Paste>>"), ("Select all", "<<SelectAll>>")):
             self.entry_menu.add_command(label=label, command=partial(self._entry_menu_command, event))
         self.entry_menu_widget: ttk.Entry | None = None  # The field the menu was opened on.
-        # macOS reports the right button as button 2, and Control-click means the same.
-        for sequence in ("<Button-2>", "<Control-Button-1>") if _MACOS else ("<Button-3>",):
+        # Tk 8.6 on macOS reports the right button as button 2 and Tk 9 as button 3; Control-click
+        # means the same there.
+        for sequence in ("<Button-2>", "<Button-3>", "<Control-Button-1>") if _MACOS else ("<Button-3>",):
             root.bind_class("TEntry", sequence, self._show_entry_menu, add="+")
 
         header = ttk.Frame(root, style="Header.TFrame", padding=(16, 10))
@@ -447,23 +448,22 @@ class App:
     def _show_about(self) -> None:
         messagebox.showinfo(TITLE, f"{TITLE} {__version__}\n\n{_REPO_URL}", parent=self.root)
 
-    def _paste_code(self) -> str:
-        """Replace the field with what the user pasted, cut down to the code when it holds one.
+    def _paste_code(self) -> None:
+        """Make a paste replace the field, then cut what was pasted down to the code.
 
-        Runs only on the user's own paste, so the clipboard is still never read unasked.
+        The field is emptied here and Tk's own binding then pastes, so the app itself still
+        never reads the clipboard.
         """
+        self.code_var.set("")
+        self.root.after_idle(self._keep_only_code)
+
+    def _keep_only_code(self) -> None:
         try:
-            text = self.root.clipboard_get()
-        except tk.TclError:
-            return "break"  # Empty, or not text.
-        try:
-            text = auth.parse_authorization_code(text)
+            code = auth.parse_authorization_code(self.code_var.get())
         except auth.AuthError:
-            pass  # Keep the pasted text; Sign in then says what is wrong with it.
-        self.code_var.set(text)
+            return  # Keep the pasted text; Sign in then says what is wrong with it.
+        self.code_var.set(code)
         self.code_entry.icursor("end")
-        self.code_entry.selection_clear()
-        return "break"
 
     def _show_entry_menu(self, event: tk.Event) -> None:
         widget = event.widget

@@ -601,18 +601,6 @@ class ClipboardTests(AppTestCase):
         self.assertEqual(store.data["access_token"], "access1")
         clipboard.assert_not_called()
 
-    def test_the_clipboard_is_read_only_when_the_user_pastes(self):
-        app = self._app(FakeHttp(), MemoryStore())
-        clipboard = self._patch(self.root, "clipboard_get", return_value=PAGE)
-        self._patch(gui.webbrowser, "open")
-
-        app._open_login()
-        self._settle(app)
-        clipboard.assert_not_called()
-
-        app.code_entry.event_generate("<<Paste>>")
-        clipboard.assert_called_once()
-
 
 CODE = "0123456789abcdef0123456789abcdef"
 PAGE = f'{{"warning":"Do not share","redirectUrl":"https://x","authorizationCode":"{CODE}","sid":null}}'
@@ -620,8 +608,12 @@ PAGE = f'{{"warning":"Do not share","redirectUrl":"https://x","authorizationCode
 
 class EditingTests(AppTestCase):
     def _paste(self, app, text):
-        self._patch(self.root, "clipboard_get", return_value=text)
+        """Paste as the user does; Tk's own binding reads the clipboard, not the app."""
+        self.root.clipboard_clear()
+        if text:
+            self.root.clipboard_append(text)
         app.code_entry.event_generate("<<Paste>>")
+        self.root.update_idletasks()
 
     def _open_menu(self, app, widget):
         popup = self._patch(app.entry_menu, "tk_popup")
@@ -652,14 +644,14 @@ class EditingTests(AppTestCase):
         self._settle(app)
         self.assertIn("authorizationCode", self.errors[0])
 
-    def test_pasting_an_empty_clipboard_keeps_the_field(self):
+    def test_the_app_never_reads_the_clipboard_itself(self):
         app = self._app(FakeHttp(), MemoryStore())
-        app.code_var.set(CODE)
-        self._patch(self.root, "clipboard_get", side_effect=tk.TclError("CLIPBOARD selection doesn't exist"))
+        clipboard = self._patch(self.root, "clipboard_get")
 
-        app.code_entry.event_generate("<<Paste>>")
+        self._paste(app, PAGE)
 
         self.assertEqual(app.code_var.get(), CODE)
+        clipboard.assert_not_called()
 
     def test_ctrl_a_selects_all_on_linux(self):
         self._app(FakeHttp(), MemoryStore())
