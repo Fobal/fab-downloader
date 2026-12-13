@@ -198,6 +198,30 @@ class LibraryTests(AppTestCase):
         self.assertEqual([bool(int(app.tree.column(c, "stretch"))) for c in columns], [False, False, False, False, True])
         self.assertGreater(app.tree.column("title", "width"), app.tree.column("type", "width"), "Title gets the room")
 
+    def test_searching_does_not_fit_the_columns_again(self):
+        # Fitting measures every cell: slow for a large library, and the widths jumped while typing.
+        app = self._signed_in_app()
+        fit = self._patch(app, "_fit_columns")
+
+        app.search_var.set("alpha")
+        self._settle(app)
+
+        self.assertEqual(self._titles(app), ["Logic Driver"])
+        fit.assert_not_called()
+
+    def test_columns_fit_the_items_a_search_hides_too(self):
+        self.root.deiconify()
+        app = self._signed_in_app()
+        self.root.update()
+        fitted = app.tree["displaycolumns"][1:-1]  # Title and the last column take what is left.
+        widths = [app.tree.column(c, "width") for c in fitted]
+
+        app.search_var.set("zeta")  # Hides Logic Driver, whose seller has the longer name.
+        self._settle(app)
+        app._fit_columns()
+
+        self.assertEqual([app.tree.column(c, "width") for c in fitted], widths)
+
     def test_search_filters_the_list(self):
         app = self._signed_in_app()
 

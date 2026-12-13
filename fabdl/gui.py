@@ -231,7 +231,7 @@ class App:
         library.rowconfigure(1, weight=1)
         ttk.Label(library, text="Search").grid(row=0, column=0, sticky="w")
         self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *_: self._show_items())
+        self.search_var.trace_add("write", lambda *_: self._show_items(fit=False))
         ttk.Entry(library, textvariable=self.search_var).grid(row=0, column=1, sticky="ew", padx=8)
         self.refresh_button = ttk.Button(library, text="Refresh", command=self._load_library)
         self.refresh_button.grid(row=0, column=2)
@@ -577,7 +577,8 @@ class App:
         heading_font = tkfont.Font(root=self.root, font=style.lookup("Treeview.Heading", "font") or "TkHeadingFont")
         scale = self._scale()
         index = _ALL_COLUMNS.index(column)
-        texts = [str(values[index]) for row in self.tree.get_children() if len(values := self.tree.item(row, "values")) > index]
+        # Every item counts, not only the rows a search shows, so the widths hold while searching.
+        texts = [self._row_values(item)[index] for item in self.items]
         heading = heading_font.measure(_HEADINGS[column] + _SORT_ARROWS[0])
         text = max((cell_font.measure(t) for t in texts), default=0)
         low, high = (round(limit * scale) for limit in _COLUMN_LIMITS[column])
@@ -862,20 +863,16 @@ class App:
         return f"{len(self.items)} items with Unreal Engine builds."
 
     def _show_items(self, *, fit: bool = True) -> None:
-        """Fill the list; fit=False keeps the column widths, as when only the order changes."""
+        """Fill the list; fit=False keeps the column widths, as when only the order or the search changes.
+
+        Fitting measures every cell, so it is left for when the items or their texts change.
+        """
         selected = {item.asset_id for item in self.selected_items()}
         search = self.search_var.get().strip()
         visible = _search(self.items, search) if search else self.items
         self.tree.delete(*self.tree.get_children())
         self.rows, self.row_ids = {}, {}
-        rows = []
-        for item in visible:
-            job = self.jobs.latest(item.asset_id)
-            values = (
-                item.title, item.seller, ", ".join(item.categories), _type_text(item), _engines_text(item),
-                self._installed_text(item), _job_text(job) if job else "",
-            )
-            rows.append((values, item))
+        rows = [(self._row_values(item), item) for item in visible]
         rows = _sorted_rows(rows, _ALL_COLUMNS.index(self.sort_column), self.sort_reverse)
         for index, (values, item) in enumerate(rows):
             row = self.tree.insert("", "end", values=values, tags=("stripe",) if index % 2 else ())
@@ -886,6 +883,14 @@ class App:
         if fit:
             self._fit_columns()
         self._item_selected()
+
+    def _row_values(self, item: LibraryItem) -> tuple[str, ...]:
+        """The item's cell texts, in the order of _ALL_COLUMNS."""
+        job = self.jobs.latest(item.asset_id)
+        return (
+            item.title, item.seller, ", ".join(item.categories), _type_text(item), _engines_text(item),
+            self._installed_text(item), _job_text(job) if job else "",
+        )
 
     def _installed_text(self, item: LibraryItem) -> str:
         plugin = self.installed.get(item.asset_id)
