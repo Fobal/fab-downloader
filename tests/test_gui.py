@@ -737,14 +737,16 @@ class MultiSelectTests(AppTestCase):
         app.tree.selection_set(app.tree.get_children())
         self.root.update()
 
-    def test_downloads_every_selected_item_with_its_default_engine(self):
+    def test_downloads_every_selected_item_with_the_newest_engine_by_default(self):
         app = self._signed_in_app()
         app.folder_var.set(str(self.temp))
         self.assertEqual(str(app.tree["selectmode"]), "extended", "Ctrl+click and Shift+click add to the selection")
         self._select_all(app)
         self.assertEqual(app.action_button["text"], "Download 2 items")
-        self.assertEqual(app.engine_var.get(), "Per item")
-        self.assertEqual(str(app.engine_box["state"]), "disabled")
+        self.assertEqual(list(app.engine_box["values"]), ["UE_5.1", "UE_5.2", "UE_5.3"], "every version either has")
+        self.assertEqual(app.engine_var.get(), "UE_5.3")
+        self.assertEqual(str(app.engine_box["state"]), "readonly")
+        self.assertIn("1 of the 2 selected items have no UE_5.3 build", app._engine_tip_text())
         calls = []
 
         def fake_download(http, session, item, version, target, *, on_manifest, report, stop):
@@ -762,14 +764,41 @@ class MultiSelectTests(AppTestCase):
         self.assertEqual(app.status_var.get(), "2 of 2 done.")
         self.assertEqual([values[6] for values in self._rows(app)], ["Done · UE_5.3", "Done · UE_5.2"])
 
-    def test_keeps_the_selection_when_the_list_is_redrawn(self):
+    def test_downloads_the_picked_engine_for_every_selected_item_that_has_it(self):
+        app = self._signed_in_app()
+        app.folder_var.set(str(self.temp))
+        self._select_all(app)
+        app.engine_var.set("UE_5.1")  # Only Logic Driver has it.
+        app._engine_selected()
+        self.assertEqual(Settings.load(self.settings_path).engine_version, "UE_5.1")
+
+        with mock.patch.object(gui.workflow, "download_item", return_value=[]) as download_item:
+            app._start_action()
+            self._settle(app)
+
+        self.assertEqual(
+            [(c.args[2].title, c.args[3].artifact_id) for c in download_item.call_args_list],
+            [("Flow Graph", "a1-UE_5.3"), ("Logic Driver", "a2-UE_5.1")],
+        )
+
+    def test_no_note_when_every_selected_item_has_the_picked_engine(self):
         app = self._signed_in_app()
         self._select_all(app)
+
+        app.engine_var.set("UE_5.2")
+
+        self.assertEqual(app._engine_tip_text(), "")
+
+    def test_keeps_the_selection_and_its_engine_when_the_list_is_redrawn(self):
+        app = self._signed_in_app()
+        self._select_all(app)
+        app.engine_var.set("UE_5.2")
 
         app.search_var.set("o")  # Both titles contain it.
         self.root.update()
 
         self.assertEqual([item.title for item in app.selected_items()], ["Flow Graph", "Logic Driver"])
+        self.assertEqual(app.engine_var.get(), "UE_5.2")
 
     def test_queues_the_rest_when_one_output_folder_exists(self):
         app = self._signed_in_app()

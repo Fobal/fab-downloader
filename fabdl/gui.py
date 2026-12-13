@@ -44,7 +44,6 @@ _COPY_PAGE_KEYS = "⌘A, ⌘C" if _MACOS else "Ctrl+A, Ctrl+C"
 _HAND_CURSOR = "pointinghand" if _MACOS else "hand2"  # The native pointing hand on macOS.
 FOLDER, PROJECT, ENGINE = "folder", "project", "engine"
 _ACTION_LABELS = {FOLDER: "Download", PROJECT: "Add to project", ENGINE: "Install to engine"}
-_PER_ITEM = "Per item"  # Shown in the engine version box while several items are selected.
 _PROJECT_HINT = "Choose your .uproject with the ... button next to Project."
 _ENGINE_HINT = "No Unreal Engine installs were found. Choose an engine folder with the ... button."
 _POLL_MS = 50
@@ -94,6 +93,11 @@ def default_engine(versions: list[str], preferred: str | None) -> str:
     return preferred if preferred in versions else versions[-1]
 
 
+def engine_versions_of(items: list[LibraryItem]) -> list[str]:
+    """Every engine version that at least one of the items has a build for, oldest first."""
+    return sorted({version for item in items for version in item.engine_versions}, key=engine_sort_key)
+
+
 class App:
     def __init__(
         self,
@@ -122,7 +126,7 @@ class App:
         self.rows: dict[str, LibraryItem] = {}
         self.installed: dict[str, InstalledPlugin] = {}  # By Fab asset id.
         self.updates: dict[str, UpdateStatus] = {}  # By Fab asset id.
-        self.engine_item_id: str | None = None  # The item the engine box was filled for.
+        self.engine_selection: frozenset[str] | None = None  # Asset ids of the items the engine box was filled for.
         self.result_folder: Path | None = None
         self.jobs = JobQueue()
         self.job_text = ""  # What the running job is doing, for the status line.
@@ -278,6 +282,7 @@ class App:
         self.engine_box = ttk.Combobox(actions, textvariable=self.engine_var, state="disabled", width=12)
         self.engine_box.grid(row=0, column=1, columnspan=2, sticky="w")
         self.engine_box.bind("<<ComboboxSelected>>", lambda _: self._engine_selected())
+        self.engine_tip = Tooltip(self.engine_box, lambda _x, _y: self._engine_tip_text())
 
         destination = self.settings.destination if self.settings.destination in _ACTION_LABELS else FOLDER
         self.destination_var = tk.StringVar(value=destination)
@@ -553,7 +558,7 @@ class App:
         self._set_columns()
         self.action_button.configure(text=_ACTION_LABELS[self.destination])
         self.updates = {}
-        self.engine_item_id = None  # The default engine version depends on the destination.
+        self.engine_selection = None  # The default engine version depends on the destination.
         self._scan_installed()
 
     def _set_columns(self) -> None:
@@ -909,22 +914,18 @@ class App:
     def selected_items(self) -> list[LibraryItem]:
         return [self.rows[row] for row in self.tree.selection() if row in self.rows]
 
-    def selected_item(self) -> LibraryItem | None:
-        """The selected item when exactly one is selected."""
-        items = self.selected_items()
-        return items[0] if len(items) == 1 else None
-
     def _item_selected(self) -> None:
-        item = self.selected_item()
-        versions = item.engine_versions if item else []
+        items = self.selected_items()
+        selection = frozenset(item.asset_id for item in items)
+        # With several items selected, the box offers every version any of them has; see _engine_for.
+        versions = engine_versions_of(items)
         self.engine_box.configure(values=versions)
-        # Keep the engine picked for this item when the list is redrawn; pick a default for a new item.
-        if item is None:
-            # With several items selected, each gets its default version, as for a new item.
-            self.engine_var.set(_PER_ITEM if self.selected_items() else "")
-        elif item.asset_id != self.engine_item_id or self.engine_var.get() not in versions:
+        # Keep the engine picked for this selection when the list is redrawn; pick a default for a new one.
+        if not versions:
+            self.engine_var.set("")
+        elif selection != self.engine_selection or self.engine_var.get() not in versions:
             self.engine_var.set(default_engine(versions, self._preferred_engine()))
-        self.engine_item_id = item.asset_id if item else None
+        self.engine_selection = selection
         self._update_controls()
 
     def _preferred_engine(self) -> str | None:
@@ -941,6 +942,19 @@ class App:
             self.settings.engine_version = self.engine_var.get()
             self._save_settings()
 
+    def _engine_for(self, item: LibraryItem) -> str:
+        """The picked engine version, or the item's newest when it has no build for that one."""
+        return default_engine(item.engine_versions, self.engine_var.get())
+
+    def _engine_tip_text(self) -> str:
+        """Say how many selected items have no build for the picked version, as they get another one."""
+        picked = self.engine_var.get()
+        items = self.selected_items()
+        missing = sum(picked not in item.engine_versions for item in items)
+        if not picked or not missing:
+            return ""
+        return f"{missing} of the {len(items)} selected items have no {picked} build. Each of them gets its newest build."
+
     # Download, install and updates
 
     def _start_action(self) -> None:
@@ -948,10 +962,9 @@ class App:
         items = self.selected_items()
         if (self.busy and not self.jobs.active) or self.session is None or not items:
             return
-        preferred = self._preferred_engine()
         picks = []
         for item in items:
-            engine = self.engine_var.get() if len(items) == 1 else default_engine(item.engine_versions, preferred)
+            engine = self._engine_for(item)
             version = item.version_for(engine)
             if version is not None:
                 picks.append((item, engine, version))
@@ -1252,7 +1265,6 @@ class App:
         signed_in = self.session is not None
         destination = self.destination
         selected = len(self.selected_items())
-        has_item = self.selected_item() is not None
         destination_ready = {
             FOLDER: bool(self.folder_var.get().strip()),
             PROJECT: self.project is not None,
@@ -1280,11 +1292,11 @@ class App:
         can_queue = idle or self.jobs.active
         _enable(
             self.action_button,
-            can_queue and signed_in and destination_ready and (selected > 1 or has_item and bool(self.engine_var.get())),
+            can_queue and signed_in and destination_ready and bool(selected and self.engine_var.get()),
         )
         self.action_button.configure(text=self._action_label(selected))
         _enable(self.cancel_button, self.stop_event is not None and not self.stop_event.is_set())
-        self.engine_box.configure(state="readonly" if can_queue and has_item else "disabled")
+        self.engine_box.configure(state="readonly" if can_queue and selected else "disabled")
 
     def _action_label(self, selected: int) -> str:
         if self.jobs.active:
