@@ -1232,12 +1232,15 @@ class TableTests(AppTestCase):
 
     def test_dragged_width_is_remembered_and_restored(self):
         app = self._shown_app()
+        edge = sum(int(app.tree.column(c, "width")) for c in ("title", "seller"))
+        with mock.patch.object(app.tree, "identify_region", return_value="separator"):
+            app._tree_pressed(mock.Mock(x=edge, y=5))
         app.tree.column("seller", width=150)
-        app.dragging_separator = True
         app._tree_released(None)
         scale = app._scale()
 
-        self.assertEqual(Settings.load(self.settings_path).column_widths["seller"], round(150 / scale))
+        saved = Settings.load(self.settings_path).column_widths
+        self.assertEqual(saved, {"seller": round(150 / scale)}, "the other columns still fit their text")
         app.tree.column("seller", width=50)
         app._fit_columns()
         self.assertAlmostEqual(int(app.tree.column("seller", "width")), 150, delta=1)
@@ -1265,6 +1268,20 @@ class TableTests(AppTestCase):
         self.assertIn("title", app.tree["displaycolumns"])
         app._toggle_column("category")
         self.assertIn("category", app.tree["displaycolumns"])
+
+    def test_heading_menu_ticks_the_shown_columns(self):
+        app = self._signed_in_app()
+        app._toggle_column("category")
+        menu = app.column_menu
+        popup = self._patch(menu, "tk_popup")
+
+        with mock.patch.object(app.tree, "identify_region", return_value="heading"):
+            app._show_column_menu(mock.Mock(x=5, y=5, x_root=10, y_root=20))
+
+        popup.assert_called_once_with(10, 20)
+        entries = [i for i in range(menu.index("end") + 1) if menu.type(i) == "checkbutton"]
+        ticked = {menu.entrycget(i, "label"): self.root.getboolean(self.root.getvar(str(menu.entrycget(i, "variable")))) for i in entries}
+        self.assertEqual(ticked, {"Seller": True, "Category": False, "Type": True, "Engines": True})
 
     def test_reset_forgets_widths(self):
         app = self._shown_app()

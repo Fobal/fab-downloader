@@ -118,7 +118,7 @@ class App:
         sort_column = self.settings.sort_column
         self.sort_column = sort_column if sort_column in _ALL_COLUMNS else "title"
         self.sort_reverse = self.settings.sort_descending
-        self.dragging_separator = False
+        self.dragged_column: str | None = None  # The column whose separator is being dragged.
         self.rows: dict[str, LibraryItem] = {}
         self.installed: dict[str, InstalledPlugin] = {}  # By Fab asset id.
         self.updates: dict[str, UpdateStatus] = {}  # By Fab asset id.
@@ -255,6 +255,9 @@ class App:
         self.tree.bind("<Double-Button-1>", self._tree_double_clicked)
         for button in ("<Button-2>", "<Control-Button-1>", "<Button-3>") if _MACOS else ("<Button-3>",):
             self.tree.bind(button, self._show_column_menu, add="+")
+        self.column_menu = tk.Menu(root, tearoff=False)
+        # Kept for as long as the menu: an entry loses its tick when its variable is garbage-collected.
+        self.column_shown = {column: tk.BooleanVar(root) for column in _ALL_COLUMNS if column != "title"}
         self.cell_tip = Tooltip(self.tree, self._cell_tip_text)
         scrollbar = ttk.Scrollbar(listing, orient="vertical", command=self.tree.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
@@ -626,15 +629,16 @@ class App:
 
     def _tree_pressed(self, event: tk.Event) -> None:
         self.cell_tip.hide()
-        self.dragging_separator = self.tree.identify_region(event.x, event.y) == "separator"
+        on_separator = self.tree.identify_region(event.x, event.y) == "separator"
+        self.dragged_column = self._separator_column(event.x) if on_separator else None
 
     def _tree_released(self, _event: tk.Event) -> None:
-        """Remember the widths after a separator is dragged."""
-        if self.dragging_separator:
-            self.dragging_separator = False
-            self._remember_widths(self.tree["displaycolumns"])
+        """Remember the width of the column whose separator was dragged; the others still fit their text."""
+        if self.dragged_column is not None:
+            column, self.dragged_column = self.dragged_column, None
+            self._remember_widths((column,))
 
-    def _remember_widths(self, columns: Any) -> None:
+    def _remember_widths(self, columns: tuple[str, ...]) -> None:
         # Title and the last column take what is left, so only the others are remembered.
         shown = tuple(self.tree["displaycolumns"])
         scale = self._scale()
@@ -667,11 +671,13 @@ class App:
         """Right-clicking a heading lists the columns, to hide or show them."""
         if self.tree.identify_region(event.x, event.y) != "heading":
             return None
-        menu = tk.Menu(self.root, tearoff=False)
+        menu = self.column_menu
+        menu.delete(0, "end")  # The columns on offer depend on the destination and the queue.
         for column in self._available_columns():
             if column == "title":
                 continue  # Always shown: it is how a row is told apart.
-            shown = tk.BooleanVar(menu, value=column not in self.settings.hidden_columns)
+            shown = self.column_shown[column]
+            shown.set(column not in self.settings.hidden_columns)
             menu.add_checkbutton(label=_HEADINGS[column], variable=shown, command=partial(self._toggle_column, column))
         menu.add_separator()
         menu.add_command(label="Reset column widths", command=self._reset_widths)
