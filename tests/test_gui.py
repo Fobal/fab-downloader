@@ -506,6 +506,10 @@ class DownloadTests(AppTestCase):
         self.assertIn("starting the same download again continues from there", ask.call_args.args[1])
 
 
+if __name__ == "__main__":
+    unittest.main()
+
+
 class QueueTests(AppTestCase):
     """Jobs held mid-run: start_thread keeps each task until the test runs it."""
 
@@ -559,13 +563,13 @@ class QueueTests(AppTestCase):
         self.assertIn("status", app.tree["displaycolumns"])
 
         self._queue(app, "Logic Driver")
-        self.assertEqual(self._status(app, "Flow Graph"), "Preparing")
-        self.assertEqual(self._status(app, "Logic Driver"), "Queued")
+        self.assertEqual(self._status(app, "Flow Graph"), "Preparing · UE_5.3")
+        self.assertEqual(self._status(app, "Logic Driver"), "Queued · UE_5.2")
         self.assertIn("1 more queued", app.status_var.get())
 
         self._run_next(app)
-        self.assertEqual(self._status(app, "Flow Graph"), "Done")
-        self.assertEqual(self._status(app, "Logic Driver"), "Preparing", "the next one started by itself")
+        self.assertEqual(self._status(app, "Flow Graph"), "Done · UE_5.3")
+        self.assertEqual(self._status(app, "Logic Driver"), "Preparing · UE_5.2", "the next one started by itself")
         self._run_next(app)
 
         self.assertEqual(self.calls, ["Flow Graph", "Logic Driver"])
@@ -596,7 +600,7 @@ class QueueTests(AppTestCase):
         self._run_next(app)
 
         self.assertEqual(app.status_var.get(), "1 of 2 done, 1 failed.")
-        self.assertEqual(self._status(app, "Flow Graph"), "Failed")
+        self.assertEqual(self._status(app, "Flow Graph"), "Failed · UE_5.3")
         self.assertEqual(len(self.errors), 1)
         self.assertIn("Flow Graph (UE_5.3): RuntimeError: disk full", self.errors[0])
 
@@ -606,7 +610,7 @@ class QueueTests(AppTestCase):
         self._queue(app, "Logic Driver")
 
         app.cancel_button.invoke()
-        self.assertEqual(self._status(app, "Logic Driver"), "Cancelled")
+        self.assertEqual(self._status(app, "Logic Driver"), "Cancelled · UE_5.2")
         self.outcomes["Flow Graph"] = DownloadCancelled()
         self._run_next(app)
 
@@ -670,7 +674,7 @@ class MultiSelectTests(AppTestCase):
             ("Logic Driver", "a2-UE_5.2", self.temp / "Logic Driver UE_5.2"),
         ])
         self.assertEqual(app.status_var.get(), "2 of 2 done.")
-        self.assertEqual([values[3] for values in self._rows(app)], ["Done", "Done"])
+        self.assertEqual([values[3] for values in self._rows(app)], ["Done · UE_5.3", "Done · UE_5.2"])
 
     def test_keeps_the_selection_when_the_list_is_redrawn(self):
         app = self._signed_in_app()

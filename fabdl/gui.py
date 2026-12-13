@@ -50,7 +50,7 @@ _ENGINE_HINT = "No Unreal Engine installs were found. Choose an engine folder wi
 _POLL_MS = 50
 _ALL_COLUMNS = ("title", "type", "installed", "status")
 _FOLDER_COLUMNS = ("title", "type")
-_COLUMN_WIDTHS = {"title": 360, "type": 140, "installed": 220, "status": 110}  # Before stretching to fill the list.
+_COLUMN_WIDTHS = {"title": 360, "type": 140, "installed": 220, "status": 150}  # Before stretching to fill the list.
 
 # The window's light theme.
 _BACKGROUND = "#FFFFFF"
@@ -495,6 +495,8 @@ class App:
         columns = _FOLDER_COLUMNS if self.destination == FOLDER else _ALL_COLUMNS[:3]
         if self.jobs.has_jobs:
             columns = (*columns, "status")
+        if tuple(self.tree["displaycolumns"]) == columns:
+            return  # Keep widths the user may have dragged.
         self.tree.configure(displaycolumns=columns)
         # Start the columns over, or a later column lands past the edge of a stretched Title.
         for column, width in _COLUMN_WIDTHS.items():
@@ -633,7 +635,7 @@ class App:
         self.rows, self.row_ids = {}, {}
         for index, item in enumerate(visible):
             job = self.jobs.latest(item.asset_id)
-            values = (item.title, _type_text(item), self._installed_text(item), job.describe() if job else "")
+            values = (item.title, _type_text(item), self._installed_text(item), _job_text(job) if job else "")
             row = self.tree.insert("", "end", values=values, tags=("stripe",) if index % 2 else ())
             self.rows[row] = item
             self.row_ids[item.asset_id] = row
@@ -832,8 +834,8 @@ class App:
             self._start_next()
             return
         self.busy = False
+        self._update_controls()  # Before the summary, whose dialog may wait for the user.
         self._run_finished()
-        self._update_controls()
 
     def _run_finished(self) -> None:
         """Say how the run went: as before for a single job, as a summary for several."""
@@ -876,7 +878,7 @@ class App:
     def _show_job(self, job: Job) -> None:
         row = self.row_ids.get(job.asset_id)
         if row is not None and self.jobs.latest(job.asset_id) is job:
-            self.tree.set(row, "status", job.describe())
+            self.tree.set(row, "status", _job_text(job))
 
     def _download_finished(self, out_dir: Path, paths: list[Path]) -> None:
         folders = workflow.folders_with_plugins(paths)
@@ -1042,6 +1044,11 @@ class App:
             if not messagebox.askokcancel(TITLE, message, parent=self.root):
                 return
         self.root.destroy()
+
+
+def _job_text(job: Job) -> str:
+    """The Status column: the job's state and the engine version it was queued with."""
+    return f"{job.describe()} · {job.engine}"
 
 
 def _error_message(error: Exception) -> str:
