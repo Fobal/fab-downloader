@@ -1362,7 +1362,9 @@ class TableTests(AppTestCase):
         popup.assert_called_once_with(10, 20)
         entries = [i for i in range(menu.index("end") + 1) if menu.type(i) == "checkbutton"]
         ticked = {menu.entrycget(i, "label"): self.root.getboolean(self.root.getvar(str(menu.entrycget(i, "variable")))) for i in entries}
-        self.assertEqual(ticked, {"Seller": True, "Category": False, "Type": True, "Engines": True})
+        self.assertEqual(
+            ticked, {"Seller": True, "Category": False, "Type": True, "Engines": True, "Downloaded": True}
+        )
 
     def _on_row(self, app, asset_id):
         """Point at the item's row: the hidden test window has no layout for Tk to look up."""
