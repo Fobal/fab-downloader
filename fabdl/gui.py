@@ -26,6 +26,7 @@ from . import __version__, auth, workflow
 from .auth import Session, SessionStore
 from .download import DownloadCancelled
 from .fab import LibraryItem, find_items
+from .jobs import CANCELLED, DONE, FAILED, Job, JobQueue
 from .install import ContentResult, InstalledPlugin, InstallResult, PluginTarget, installed_plugins
 from .manifest import Manifest
 from .net import HttpClient
@@ -43,12 +44,13 @@ _COPY_PAGE_KEYS = "⌘A, ⌘C" if _MACOS else "Ctrl+A, Ctrl+C"
 _HAND_CURSOR = "pointinghand" if _MACOS else "hand2"  # The native pointing hand on macOS.
 FOLDER, PROJECT, ENGINE = "folder", "project", "engine"
 _ACTION_LABELS = {FOLDER: "Download", PROJECT: "Add to project", ENGINE: "Install to engine"}
+_PER_ITEM = "Per item"  # Shown in the engine version box while several items are selected.
 _PROJECT_HINT = "Choose your .uproject with the ... button next to Project."
 _ENGINE_HINT = "No Unreal Engine installs were found. Choose an engine folder with the ... button."
 _POLL_MS = 50
-_ALL_COLUMNS = ("title", "type", "installed")
+_ALL_COLUMNS = ("title", "type", "installed", "status")
 _FOLDER_COLUMNS = ("title", "type")
-_COLUMN_WIDTHS = {"title": 360, "type": 140, "installed": 220}  # Before stretching to fill the list.
+_COLUMN_WIDTHS = {"title": 360, "type": 140, "installed": 220, "status": 150}  # Before stretching to fill the list.
 
 # The window's light theme.
 _BACKGROUND = "#FFFFFF"
@@ -109,6 +111,9 @@ class App:
         self.updates: dict[str, UpdateStatus] = {}  # By Fab asset id.
         self.engine_item_id: str | None = None  # The item the engine box was filled for.
         self.result_folder: Path | None = None
+        self.jobs = JobQueue()
+        self.job_text = ""  # What the running job is doing, for the status line.
+        self.row_ids: dict[str, str] = {}  # Tree rows by Fab asset id; rows are recreated on every redraw.
         self.busy = False
         self.stop_event: threading.Event | None = None  # Set to cancel the running download.
         self.events: queue.Queue[Callable[[], None]] = queue.Queue()
@@ -224,8 +229,10 @@ class App:
         listing.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(10, 0))
         listing.columnconfigure(0, weight=1)
         listing.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(listing, columns=_ALL_COLUMNS, show="headings", selectmode="browse")
-        for column, heading, stretch in (("title", "Title", True), ("type", "Type", False), ("installed", "Installed", True)):
+        self.tree = ttk.Treeview(listing, columns=_ALL_COLUMNS, show="headings", selectmode="extended")
+        for column, heading, stretch in (
+            ("title", "Title", True), ("type", "Type", False), ("installed", "Installed", True), ("status", "Status", False),
+        ):
             self.tree.heading(column, text=heading, anchor="w")
             self.tree.column(column, width=_COLUMN_WIDTHS[column], stretch=stretch)
         self.tree.tag_configure("stripe", background=_HEADER)
@@ -371,7 +378,7 @@ class App:
             self.progress.configure(value=0, maximum=1)
             self._update_controls()
             return
-        message = str(error) if isinstance(error, (SignInRequired, *EXPECTED_ERRORS)) else f"{type(error).__name__}: {error}"
+        message = _error_message(error)
         self.status_var.set(f"Error: {message}")
         if isinstance(error, SignInRequired):
             self._set_session(None)
@@ -520,14 +527,23 @@ class App:
 
     def _apply_destination(self) -> None:
         """Match the columns, button caption and installed plugins to the destination."""
-        self.tree.configure(displaycolumns=_FOLDER_COLUMNS if self.destination == FOLDER else _ALL_COLUMNS)
-        # Start the columns over, or the Installed column lands past the edge of a stretched Title.
-        for column, width in _COLUMN_WIDTHS.items():
-            self.tree.column(column, width=width)
+        self._set_columns()
         self.action_button.configure(text=_ACTION_LABELS[self.destination])
         self.updates = {}
         self.engine_item_id = None  # The default engine version depends on the destination.
         self._scan_installed()
+
+    def _set_columns(self) -> None:
+        """Installed for a project or engine, and Status once something has been queued."""
+        columns = _FOLDER_COLUMNS if self.destination == FOLDER else _ALL_COLUMNS[:3]
+        if self.jobs.has_jobs:
+            columns = (*columns, "status")
+        if tuple(self.tree["displaycolumns"]) == columns:
+            return  # Keep widths the user may have dragged.
+        self.tree.configure(displaycolumns=columns)
+        # Start the columns over, or a later column lands past the edge of a stretched Title.
+        for column, width in _COLUMN_WIDTHS.items():
+            self.tree.column(column, width=width)
 
     def _select_destination(self, destination: str) -> None:
         if not self.busy and self.destination != destination:
@@ -655,17 +671,19 @@ class App:
         return f"{len(self.items)} items with Unreal Engine builds."
 
     def _show_items(self) -> None:
-        selected = self.selected_item()
+        selected = {item.asset_id for item in self.selected_items()}
         search = self.search_var.get().strip()
         visible = find_items(self.items, search) if search else self.items
         self.tree.delete(*self.tree.get_children())
-        self.rows = {}
+        self.rows, self.row_ids = {}, {}
         for index, item in enumerate(visible):
-            values = (item.title, _type_text(item), self._installed_text(item))
+            job = self.jobs.latest(item.asset_id)
+            values = (item.title, _type_text(item), self._installed_text(item), _job_text(job) if job else "")
             row = self.tree.insert("", "end", values=values, tags=("stripe",) if index % 2 else ())
             self.rows[row] = item
-            if item == selected:
-                self.tree.selection_set(row)
+            self.row_ids[item.asset_id] = row
+            if item.asset_id in selected:
+                self.tree.selection_add(row)
         self._item_selected()
 
     def _installed_text(self, item: LibraryItem) -> str:
@@ -676,9 +694,13 @@ class App:
         version = plugin.record.engine_version
         return f"{version} - {status.describe()}" if status else version
 
+    def selected_items(self) -> list[LibraryItem]:
+        return [self.rows[row] for row in self.tree.selection() if row in self.rows]
+
     def selected_item(self) -> LibraryItem | None:
-        selection = self.tree.selection()
-        return self.rows.get(selection[0]) if selection else None
+        """The selected item when exactly one is selected."""
+        items = self.selected_items()
+        return items[0] if len(items) == 1 else None
 
     def _item_selected(self) -> None:
         item = self.selected_item()
@@ -686,7 +708,8 @@ class App:
         self.engine_box.configure(values=versions)
         # Keep the engine picked for this item when the list is redrawn; pick a default for a new item.
         if item is None:
-            self.engine_var.set("")
+            # With several items selected, each gets its default version, as for a new item.
+            self.engine_var.set(_PER_ITEM if self.selected_items() else "")
         elif item.asset_id != self.engine_item_id or self.engine_var.get() not in versions:
             self.engine_var.set(default_engine(versions, self._preferred_engine()))
         self.engine_item_id = item.asset_id if item else None
@@ -709,71 +732,201 @@ class App:
     # Download, install and updates
 
     def _start_action(self) -> None:
-        if self.destination == PROJECT:
-            self._add_to_project()
-        elif self.destination == ENGINE:
-            self._install_to_engine()
-        else:
-            self._download()
-
-    def _download(self) -> None:
-        item, engine, folder = self.selected_item(), self.engine_var.get(), self.folder_var.get().strip()
-        version = item.version_for(engine) if item else None
-        if self.busy or item is None or version is None or not folder:
+        """Queue the selected items for the destination; the first starts at once when nothing else runs."""
+        items = self.selected_items()
+        if (self.busy and not self.jobs.active) or self.session is None or not items:
             return
+        preferred = self._preferred_engine()
+        picks = []
+        for item in items:
+            engine = self.engine_var.get() if len(items) == 1 else default_engine(item.engine_versions, preferred)
+            version = item.version_for(engine)
+            if version is not None:
+                picks.append((item, engine, version))
+        target = self._target_engine()
+        if target is not None:
+            mismatched = [(item, engine) for item, engine, _ in picks if engine != target[0]]
+            if mismatched and not self._confirm_engines(mismatched, *target):
+                picks = [pick for pick in picks if (pick[0], pick[1]) not in mismatched]
+        prepare = {FOLDER: self._folder_job, PROJECT: self._project_job, ENGINE: self._engine_job}[self.destination]
+        added, problems = [], []
+        for item, engine, version in picks:
+            job, problem = prepare(item, engine, version)
+            if job is not None and not self.jobs.add(job):
+                problem = f"{item.title} ({engine}) is already in the queue."
+            elif job is not None:
+                added.append(job)
+            if problem:
+                problems.append(problem)
+        if added:
+            self._set_columns()
+            for job in added:
+                self._show_job(job)
+            if self.jobs.current is None:
+                self._start_next()
+            else:
+                self._show_job_text()
+                self._update_controls()
+        if problems:
+            messagebox.showerror(TITLE, "\n".join(problems), parent=self.root)
+
+    def _target_engine(self) -> tuple[str, str] | None:
+        """The engine version a project or engine destination uses, and how to name it."""
+        engine = self.selected_engine()
+        if self.destination == PROJECT and self.project:
+            return self.project.engine.version, self.project.name
+        if self.destination == ENGINE and engine:
+            return engine.version, f"the engine at {engine.root}"
+        return None
+
+    def _confirm_engines(self, mismatched: list[tuple[LibraryItem, str]], target_version: str, target_name: str) -> bool:
+        """Ask once before installing builds made for another engine version."""
+        if len(mismatched) == 1:
+            item, build_version = mismatched[0]
+            return self._confirm_engine(item, build_version, target_version, target_name)
+        lines = "\n".join(f"{item.title} ({build_version})" for item, build_version in mismatched)
+        return messagebox.askyesno(
+            TITLE,
+            f"{target_name} uses {target_version}, but these builds are for another version:\n\n{lines}\n\n"
+            "They may not compile. Install them anyway? No queues only the matching builds.",
+            parent=self.root,
+        )
+
+    def _folder_job(self, item: LibraryItem, engine: str, version: Any) -> tuple[Job | None, str]:
+        folder = self.folder_var.get().strip()
+        if not folder:
+            return None, ""
         self.settings.download_folder = folder
         self._save_settings()
         out_dir = workflow.output_folder(Path(folder), item, engine)
         if out_dir.exists():
-            messagebox.showerror(TITLE, f"{out_dir} already exists. Delete it or choose another folder.", parent=self.root)
+            return None, f"{out_dir} already exists. Delete it or choose another folder."
+
+        def work(session: Session, callbacks: dict[str, Any]) -> list[Path]:
+            return workflow.download_item(self.http, session, item, version, out_dir, **callbacks)
+
+        key = (FOLDER, os.path.normcase(os.path.normpath(out_dir)))
+        return Job(item.asset_id, item.title, engine, key, Path(folder), work, partial(self._download_finished, out_dir)), ""
+
+    def _project_job(self, item: LibraryItem, engine: str, version: Any) -> tuple[Job | None, str]:
+        project = self.project
+        if project is None:
+            return None, ""
+
+        def work(session: Session, callbacks: dict[str, Any]) -> InstallResult | ContentResult:
+            return workflow.add_to_project(self.http, session, item, version, engine, project, **callbacks)
+
+        key = (PROJECT, str(project.path), item.asset_id)
+        return Job(item.asset_id, item.title, engine, key, project.root, work, self._install_finished), ""
+
+    def _engine_job(self, item: LibraryItem, engine: str, version: Any) -> tuple[Job | None, str]:
+        target = self.selected_engine()
+        if target is None:
+            return None, ""
+
+        def work(session: Session, callbacks: dict[str, Any]) -> InstallResult:
+            return workflow.install_to_engine(self.http, session, item, version, target, **callbacks)
+
+        key = (ENGINE, str(target.root), item.asset_id)
+        place = PluginTarget.for_engine(target).plugins_dir
+        return Job(item.asset_id, item.title, engine, key, place, work, self._install_finished), ""
+
+    def _start_next(self) -> None:
+        job = self.jobs.start_next()
+        if job is None:
             return
+        self.busy = True
         stop = self._prepare_progress()
+        self.job_text = f"Preparing {job.title} ({job.engine})..."
+        self._show_job_text()
+        self._show_job(job)
+        self._update_controls()
+        callbacks = self._progress_callbacks(job, stop)
 
-        def work() -> list[Path]:
-            return workflow.download_item(
-                self.http, self._fresh_session(), item, version, out_dir, **self._progress_callbacks(item, engine, stop)
-            )
+        def task() -> None:
+            try:
+                result = job.work(self._fresh_session(), callbacks)
+            except Exception as error:  # Every failure is reported in the window.
+                self.events.put(partial(self._job_failed, job, error))
+            else:
+                self.events.put(partial(self._job_succeeded, job, result))
 
-        self._run(f"Preparing {item.title} ({engine})...", work, partial(self._download_finished, out_dir))
+        self.start_thread(task)
+
+    def _job_succeeded(self, job: Job, result: Any) -> None:
+        self.jobs.finish(job, DONE)
+        job.on_done(result)
+        self._job_ended(job)
+
+    def _job_failed(self, job: Job, error: Exception) -> None:
+        if isinstance(error, DownloadCancelled):
+            self.jobs.finish(job, CANCELLED)
+        else:
+            self.jobs.finish(job, FAILED, _error_message(error))
+            if isinstance(error, SignInRequired):
+                for waiting in self.jobs.cancel_waiting():
+                    self._show_job(waiting)
+                self._set_session(None)
+        self._job_ended(job)
+
+    def _job_ended(self, job: Job) -> None:
+        self.stop_event = None
+        self.cancel_button.grid_remove()
+        self._show_job(job)
+        if self.jobs.waiting:
+            self._start_next()
+            return
+        self.busy = False
+        self._update_controls()  # Before the summary, whose dialog may wait for the user.
+        self._run_finished()
+
+    def _run_finished(self) -> None:
+        """Say how the run went: as before for a single job, as a summary for several."""
+        run = self.jobs.run
+        failed = [job for job in run if job.state == FAILED]
+        done = [job for job in run if job.state == DONE]
+        if len(run) == 1:
+            if run[0].state == CANCELLED:
+                self.status_var.set("Cancelled.")
+                self.progress.configure(value=0, maximum=1)
+            elif failed:
+                self.status_var.set(f"Error: {failed[0].error}")
+                messagebox.showerror(TITLE, failed[0].error, parent=self.root)
+            return
+        cancelled = sum(job.state == CANCELLED for job in run)
+        parts = [f"{len(done)} of {len(run)} done"]
+        if failed:
+            parts.append(f"{len(failed)} failed")
+        if cancelled:
+            parts.append(f"{cancelled} cancelled")
+        self.status_var.set(", ".join(parts) + ".")
+        if len(done) > 1:
+            self.result_folder = done[0].place  # Every job of a run saves to the same destination.
+        if done:
+            self.progress.configure(value=1, maximum=1)
+            self.open_button.grid()
+        else:
+            self.progress.configure(value=0, maximum=1)
+        if failed:
+            lines = [f"{job.title} ({job.engine}): {job.error}" for job in failed]
+            messagebox.showerror(TITLE, "These could not be saved:\n\n" + "\n".join(lines), parent=self.root)
+
+    def _show_job_text(self) -> None:
+        """What the running job is doing, and how many wait behind it."""
+        if self.stop_event is not None and self.stop_event.is_set():
+            return  # Keep showing that it is cancelling.
+        waiting = self.jobs.waiting
+        self.status_var.set(self.job_text + (f" {waiting} more queued." if waiting else ""))
+
+    def _show_job(self, job: Job) -> None:
+        row = self.row_ids.get(job.asset_id)
+        if row is not None and self.jobs.latest(job.asset_id) is job:
+            self.tree.set(row, "status", _job_text(job))
 
     def _download_finished(self, out_dir: Path, paths: list[Path]) -> None:
         folders = workflow.folders_with_plugins(paths)
         lines = [f"Saved to {out_dir}", *(f"Plugin folder: {folder}" for folder in folders)]
         self._show_result(folders[0] if len(folders) == 1 else out_dir, lines)
-
-    def _add_to_project(self) -> None:
-        item, engine, project = self.selected_item(), self.engine_var.get(), self.project
-        version = item.version_for(engine) if item else None
-        if self.busy or item is None or version is None or project is None:
-            return
-        if not self._confirm_engine(item, engine, project.engine.version, project.name):
-            return
-        stop = self._prepare_progress()
-
-        def work() -> InstallResult | ContentResult:
-            return workflow.add_to_project(
-                self.http, self._fresh_session(), item, version, engine, project,
-                **self._progress_callbacks(item, engine, stop),
-            )
-
-        self._run(f"Preparing {item.title} ({engine})...", work, self._install_finished)
-
-    def _install_to_engine(self) -> None:
-        item, version_name, engine = self.selected_item(), self.engine_var.get(), self.selected_engine()
-        version = item.version_for(version_name) if item else None
-        if self.busy or item is None or version is None or engine is None:
-            return
-        if not self._confirm_engine(item, version_name, engine.version, f"the engine at {engine.root}"):
-            return
-        stop = self._prepare_progress()
-
-        def work() -> InstallResult:
-            return workflow.install_to_engine(
-                self.http, self._fresh_session(), item, version, engine,
-                **self._progress_callbacks(item, version_name, stop),
-            )
-
-        self._run(f"Preparing {item.title} ({version_name})...", work, self._install_finished)
 
     def _confirm_engine(self, item: LibraryItem, build_version: str, target_version: str, target_name: str) -> bool:
         """Ask before installing a build made for another engine version."""
@@ -822,28 +975,36 @@ class App:
         self.stop_event = threading.Event()
         return self.stop_event
 
-    def _progress_callbacks(self, item: LibraryItem, engine: str, stop: threading.Event) -> dict[str, Any]:
+    def _progress_callbacks(self, job: Job, stop: threading.Event) -> dict[str, Any]:
         """Callbacks for the worker thread that forward progress to the main thread, and the stop event."""
         return {
-            "on_manifest": lambda manifest: self.events.put(partial(self._download_started, item, engine, manifest)),
-            "report": lambda done, total: self.events.put(partial(self._show_progress, done, total)),
+            "on_manifest": lambda manifest: self.events.put(partial(self._download_started, job, manifest)),
+            "report": lambda done, total: self.events.put(partial(self._show_progress, job, done, total)),
             "stop": stop,
         }
 
     def _cancel(self) -> None:
+        """Stop the running job and drop the ones still waiting."""
         if self.stop_event is not None and not self.stop_event.is_set():
             self.stop_event.set()
+            for job in self.jobs.cancel_waiting():
+                self._show_job(job)
             self.status_var.set("Cancelling...")
             self._update_controls()
 
-    def _download_started(self, item: LibraryItem, engine: str, manifest: Manifest) -> None:
+    def _download_started(self, job: Job, manifest: Manifest) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
             return  # Keep showing that it is cancelling.
         size_mb = sum(entry.size for entry in manifest.files) / 2**20
-        self.status_var.set(f"Downloading {item.title} ({engine}): {len(manifest.files)} files, {size_mb:.1f} MB")
+        self.job_text = f"Downloading {job.title} ({job.engine}): {len(manifest.files)} files, {size_mb:.1f} MB"
+        self._show_job_text()
 
-    def _show_progress(self, done: int, total: int) -> None:
+    def _show_progress(self, job: Job, done: int, total: int) -> None:
         self.progress.configure(value=done, maximum=total)
+        before = job.describe()
+        job.done, job.total = done, total
+        if job.describe() != before:  # Redraw the row only when its percentage changes.
+            self._show_job(job)
 
     def _show_result(self, folder: Path, lines: list[str]) -> None:
         self.result_folder = folder
@@ -870,6 +1031,7 @@ class App:
         idle = not self.busy
         signed_in = self.session is not None
         destination = self.destination
+        selected = len(self.selected_items())
         has_item = self.selected_item() is not None
         destination_ready = {
             FOLDER: bool(self.folder_var.get().strip()),
@@ -894,24 +1056,47 @@ class App:
         _enable(self.project_button, idle and destination == PROJECT)
         _enable(self.engine_choice, idle and destination == ENGINE and bool(self.engines))
         _enable(self.engine_button, idle and destination == ENGINE)
+        # While the queue runs, more items can be added to it; everything else waits for it.
+        can_queue = idle or self.jobs.active
         _enable(
             self.action_button,
-            idle and signed_in and has_item and bool(self.engine_var.get()) and destination_ready,
+            can_queue and signed_in and destination_ready and (selected > 1 or has_item and bool(self.engine_var.get())),
         )
+        self.action_button.configure(text=self._action_label(selected))
         _enable(self.cancel_button, self.stop_event is not None and not self.stop_event.is_set())
-        self.engine_box.configure(state="readonly" if idle and has_item else "disabled")
+        self.engine_box.configure(state="readonly" if can_queue and has_item else "disabled")
+
+    def _action_label(self, selected: int) -> str:
+        if self.jobs.active:
+            return f"Add {selected} to queue" if selected > 1 else "Add to queue"
+        if selected > 1:
+            return {FOLDER: f"Download {selected} items", PROJECT: f"Add {selected} to project",
+                    ENGINE: f"Install {selected} to engine"}[self.destination]
+        return _ACTION_LABELS[self.destination]
 
     def _close(self) -> None:
         if self.busy:
             message = "A task is still running. Quit anyway?"
             if self.stop_event is not None:
+                waiting = self.jobs.waiting
+                queued = f" and {waiting} more {'are' if waiting > 1 else 'is'} queued" if waiting else ""
                 message = (
-                    "A download is still running. Quit anyway?\n\nWhat it has downloaded so far is kept, "
+                    f"A download is still running{queued}. Quit anyway?\n\nWhat it has downloaded so far is kept, "
                     "and starting the same download again continues from there."
                 )
             if not messagebox.askokcancel(TITLE, message, parent=self.root):
                 return
         self.root.destroy()
+
+
+def _job_text(job: Job) -> str:
+    """The Status column: the job's state and the engine version it was queued with."""
+    return f"{job.describe()} · {job.engine}"
+
+
+def _error_message(error: Exception) -> str:
+    """Expected failures in plain words; anything else with its type, to help a bug report."""
+    return str(error) if isinstance(error, (SignInRequired, *EXPECTED_ERRORS)) else f"{type(error).__name__}: {error}"
 
 
 def _engine_index(engines: list[Engine], root: Path) -> int | None:

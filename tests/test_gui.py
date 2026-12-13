@@ -258,7 +258,7 @@ class DestinationTests(AppTestCase):
         self.assertIn("source build", app.engine_label["text"])
         self.assertEqual(app.action_button["text"], "Add to project")
         self.assertEqual(tuple(app.tree["displaycolumns"]), ALL_COLUMNS)
-        self.assertEqual(self._rows(app)[0], ("Flow Graph", "Code plugin", "UE_5.3"))
+        self.assertEqual(self._rows(app)[0], ("Flow Graph", "Code plugin", "UE_5.3", ""))
         self.assertTrue(self._shown(app.updates_button))
         self.assertTrue(self._enabled(app.updates_button))
         self.assertFalse(self._enabled(app.folder_entry))
@@ -508,6 +508,225 @@ class DownloadTests(AppTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QueueTests(AppTestCase):
+    """Jobs held mid-run: start_thread keeps each task until the test runs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.tasks = []
+        self.calls = []
+        self.outcomes = {}  # Title to an exception the fake download raises.
+
+    def _queue_app(self):
+        app = App(
+            self.root, http=FakeHttp((200, _library_page())), store=MemoryStore(token_response()),
+            settings_path=self.settings_path, start_thread=self.tasks.append, engines=[],
+        )
+        while self.tasks:  # The session check and the library load.
+            self.tasks.pop(0)()
+            self._settle(app)
+        app.folder_var.set(str(self.temp))
+        patcher = mock.patch.object(gui.workflow, "download_item", side_effect=self._fake_download)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return app
+
+    def _fake_download(self, http, session, item, version, target, *, on_manifest, report, stop):
+        self.calls.append(item.title)
+        report(1, 4)
+        if item.title in self.outcomes:
+            raise self.outcomes[item.title]
+        return [target / "Content" / "A.uasset"]
+
+    def _queue(self, app, title):
+        self._select(app, title)
+        app._start_action()
+        self._settle(app)
+
+    def _run_next(self, app):
+        self.tasks.pop(0)()
+        self._settle(app)
+
+    def _status(self, app, title):
+        return next(values[3] for values in self._rows(app) if values[0] == title)
+
+    def test_queues_items_while_one_downloads(self):
+        app = self._queue_app()
+        self._queue(app, "Flow Graph")
+
+        self.assertTrue(self._enabled(app.action_button), "more can be queued")
+        self.assertEqual(app.action_button["text"], "Add to queue")
+        self.assertFalse(self._enabled(app.refresh_button))
+        self.assertFalse(self._enabled(app.folder_radio))
+        self.assertIn("status", app.tree["displaycolumns"])
+
+        self._queue(app, "Logic Driver")
+        self.assertEqual(self._status(app, "Flow Graph"), "Preparing · UE_5.3")
+        self.assertEqual(self._status(app, "Logic Driver"), "Queued · UE_5.2")
+        self.assertIn("1 more queued", app.status_var.get())
+
+        self._run_next(app)
+        self.assertEqual(self._status(app, "Flow Graph"), "Done · UE_5.3")
+        self.assertEqual(self._status(app, "Logic Driver"), "Preparing · UE_5.2", "the next one started by itself")
+        self._run_next(app)
+
+        self.assertEqual(self.calls, ["Flow Graph", "Logic Driver"])
+        self.assertEqual(app.status_var.get(), "2 of 2 done.")
+        self.assertEqual(app.result_folder, self.temp)
+        self.assertTrue(self._shown(app.open_button))
+        self.assertEqual(app.action_button["text"], "Download")
+        self.assertTrue(self._enabled(app.refresh_button))
+        self.assertEqual(self.errors, [])
+
+    def test_refuses_to_queue_the_same_build_twice(self):
+        app = self._queue_app()
+        self._queue(app, "Flow Graph")
+
+        self._queue(app, "Flow Graph")
+
+        self.assertEqual(self.errors, ["Flow Graph (UE_5.3) is already in the queue."])
+        self.assertEqual(len(app.jobs.run), 1)
+
+    def test_a_failed_job_does_not_stop_the_queue(self):
+        app = self._queue_app()
+        self.outcomes["Flow Graph"] = RuntimeError("disk full")
+        self._queue(app, "Flow Graph")
+        self._queue(app, "Logic Driver")
+
+        self._run_next(app)
+        self.assertEqual(self.errors, [], "no dialog mid-queue")
+        self._run_next(app)
+
+        self.assertEqual(app.status_var.get(), "1 of 2 done, 1 failed.")
+        self.assertEqual(self._status(app, "Flow Graph"), "Failed · UE_5.3")
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("Flow Graph (UE_5.3): RuntimeError: disk full", self.errors[0])
+
+    def test_cancel_stops_the_download_and_drops_the_queue(self):
+        app = self._queue_app()
+        self._queue(app, "Flow Graph")
+        self._queue(app, "Logic Driver")
+
+        app.cancel_button.invoke()
+        self.assertEqual(self._status(app, "Logic Driver"), "Cancelled · UE_5.2")
+        self.outcomes["Flow Graph"] = DownloadCancelled()
+        self._run_next(app)
+
+        self.assertEqual(self.tasks, [], "nothing else started")
+        self.assertEqual(self.calls, ["Flow Graph"])
+        self.assertEqual(app.status_var.get(), "0 of 2 done, 2 cancelled.")
+        self.assertEqual(app.progress["value"], 0, "nothing was saved")
+        self.assertEqual(self.errors, [])
+        self.assertEqual(app.action_button["text"], "Download")
+
+    def test_an_ended_session_drops_the_queue(self):
+        app = self._queue_app()
+        self.outcomes["Flow Graph"] = gui.SignInRequired()
+        self._queue(app, "Flow Graph")
+        self._queue(app, "Logic Driver")
+
+        self._run_next(app)
+
+        self.assertEqual(self.tasks, [])
+        self.assertTrue(self._shown(app.sign_in_frame))
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("session ended", self.errors[0])
+
+    def test_quitting_says_how_many_are_queued(self):
+        app = self._queue_app()
+        self._queue(app, "Flow Graph")
+        self._queue(app, "Logic Driver")
+
+        with mock.patch.object(gui.messagebox, "askokcancel", return_value=False) as ask:
+            app._close()
+
+        self.assertIn("still running and 1 more is queued", ask.call_args.args[1])
+
+
+class MultiSelectTests(AppTestCase):
+    def _select_all(self, app):
+        app.tree.winfo_id()  # See _select.
+        app.tree.selection_set(app.tree.get_children())
+        self.root.update()
+
+    def test_downloads_every_selected_item_with_its_default_engine(self):
+        app = self._signed_in_app()
+        app.folder_var.set(str(self.temp))
+        self.assertEqual(str(app.tree["selectmode"]), "extended", "Ctrl+click and Shift+click add to the selection")
+        self._select_all(app)
+        self.assertEqual(app.action_button["text"], "Download 2 items")
+        self.assertEqual(app.engine_var.get(), "Per item")
+        self.assertEqual(str(app.engine_box["state"]), "disabled")
+        calls = []
+
+        def fake_download(http, session, item, version, target, *, on_manifest, report, stop):
+            calls.append((item.title, version.artifact_id, target))
+            return [target / "Content" / "A.uasset"]
+
+        with mock.patch.object(gui.workflow, "download_item", side_effect=fake_download):
+            app._start_action()
+            self._settle(app)
+
+        self.assertEqual(calls, [
+            ("Flow Graph", "a1-UE_5.3", self.temp / "Flow Graph UE_5.3"),
+            ("Logic Driver", "a2-UE_5.2", self.temp / "Logic Driver UE_5.2"),
+        ])
+        self.assertEqual(app.status_var.get(), "2 of 2 done.")
+        self.assertEqual([values[3] for values in self._rows(app)], ["Done · UE_5.3", "Done · UE_5.2"])
+
+    def test_keeps_the_selection_when_the_list_is_redrawn(self):
+        app = self._signed_in_app()
+        self._select_all(app)
+
+        app.search_var.set("o")  # Both titles contain it.
+        self.root.update()
+
+        self.assertEqual([item.title for item in app.selected_items()], ["Flow Graph", "Logic Driver"])
+
+    def test_queues_the_rest_when_one_output_folder_exists(self):
+        app = self._signed_in_app()
+        app.folder_var.set(str(self.temp))
+        (self.temp / "Flow Graph UE_5.3").mkdir()
+        self._select_all(app)
+
+        with mock.patch.object(gui.workflow, "download_item", return_value=[]) as download_item:
+            app._start_action()
+            self._settle(app)
+
+        self.assertEqual([c.args[2].title for c in download_item.call_args_list], ["Logic Driver"])
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("Flow Graph UE_5.3 already exists", self.errors[0])
+
+    def test_asks_once_about_builds_for_another_engine(self):
+        make_project(self.temp / "UE58", version=(5, 8))
+        engine = read_engine(self.temp / "UE58")
+        app = self._signed_in_app([engine])
+        self._switch(app, ENGINE)
+        self._select_all(app)
+        self.assertEqual(app.action_button["text"], "Install 2 to engine")
+
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=False) as ask, \
+                mock.patch.object(gui.workflow, "install_to_engine") as install:
+            app._start_action()
+            self._settle(app)
+
+        ask.assert_called_once()
+        self.assertIn("Flow Graph (UE_5.3)\nLogic Driver (UE_5.2)", ask.call_args.args[1])
+        install.assert_not_called()
+
+    def test_declining_one_mismatch_queues_the_matching_builds(self):
+        app = self._project_app()  # The project uses UE_5.3, which only Flow Graph has.
+        self._select_all(app)
+
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=False) as ask, \
+                mock.patch.object(gui.workflow, "add_to_project", return_value=ContentResult(app.project, [], 0, None, 0)) as add:
+            app._start_action()
+            self._settle(app)
+
+        self.assertIn("Logic Driver", ask.call_args.args[1])
+        self.assertEqual([c.args[2].title for c in add.call_args_list], ["Flow Graph"])
 
 
 class EngineDestinationTests(AppTestCase):
