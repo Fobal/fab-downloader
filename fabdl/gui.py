@@ -25,7 +25,7 @@ from typing import Any, Callable
 from . import __version__, auth, workflow
 from .auth import Session, SessionStore
 from .download import DownloadCancelled
-from .fab import LibraryItem, find_items
+from .fab import LibraryItem, engine_sort_key, find_items
 from .jobs import CANCELLED, DONE, FAILED, Job, JobQueue
 from .install import ContentResult, InstalledPlugin, InstallResult, PluginTarget, installed_plugins
 from .manifest import Manifest
@@ -48,9 +48,16 @@ _PER_ITEM = "Per item"  # Shown in the engine version box while several items ar
 _PROJECT_HINT = "Choose your .uproject with the ... button next to Project."
 _ENGINE_HINT = "No Unreal Engine installs were found. Choose an engine folder with the ... button."
 _POLL_MS = 50
-_ALL_COLUMNS = ("title", "type", "installed", "status")
-_FOLDER_COLUMNS = ("title", "type")
-_COLUMN_WIDTHS = {"title": 360, "type": 140, "installed": 220, "status": 150}  # Before stretching to fill the list.
+_ALL_COLUMNS = ("title", "seller", "category", "type", "engines", "installed", "status")
+_FOLDER_COLUMNS = ("title", "seller", "category", "type", "engines")
+_HEADINGS = {
+    "title": "Title", "seller": "Seller", "category": "Category", "type": "Type", "engines": "Engines",
+    "installed": "Installed", "status": "Status",
+}
+_COLUMN_LIMITS = {  # Fitted widths stay in these bounds, in pixels at 96 dpi.
+    "title": (200, 520), "seller": (80, 220), "category": (80, 200), "type": (70, 180), "engines": (70, 140), "installed": (90, 260), "status": (90, 200),
+}
+_SORT_ARROWS = (" \u25b2", " \u25bc")  # Ascending, descending.
 
 # The window's light theme.
 _BACKGROUND = "#FFFFFF"
@@ -106,6 +113,7 @@ class App:
         self.session: Session | None = None
         self.project: Project | None = None
         self.items: list[LibraryItem] = []
+        self.sort_column, self.sort_reverse = "title", False
         self.rows: dict[str, LibraryItem] = {}
         self.installed: dict[str, InstalledPlugin] = {}  # By Fab asset id.
         self.updates: dict[str, UpdateStatus] = {}  # By Fab asset id.
@@ -230,11 +238,10 @@ class App:
         listing.columnconfigure(0, weight=1)
         listing.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(listing, columns=_ALL_COLUMNS, show="headings", selectmode="extended")
-        for column, heading, stretch in (
-            ("title", "Title", True), ("type", "Type", False), ("installed", "Installed", True), ("status", "Status", False),
-        ):
-            self.tree.heading(column, text=heading, anchor="w")
-            self.tree.column(column, width=_COLUMN_WIDTHS[column], stretch=stretch)
+        for column in _ALL_COLUMNS:
+            self.tree.heading(column, anchor="w", command=partial(self._sort_by, column))
+            self.tree.column(column, width=_COLUMN_LIMITS[column][0], stretch=False)
+        self._show_sort_arrow()
         self.tree.tag_configure("stripe", background=_HEADER)
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", lambda _: self._item_selected())
@@ -535,15 +542,67 @@ class App:
 
     def _set_columns(self) -> None:
         """Installed for a project or engine, and Status once something has been queued."""
-        columns = _FOLDER_COLUMNS if self.destination == FOLDER else _ALL_COLUMNS[:3]
+        columns = _FOLDER_COLUMNS if self.destination == FOLDER else (*_FOLDER_COLUMNS, "installed")
         if self.jobs.has_jobs:
             columns = (*columns, "status")
         if tuple(self.tree["displaycolumns"]) == columns:
             return  # Keep widths the user may have dragged.
         self.tree.configure(displaycolumns=columns)
-        # Start the columns over, or a later column lands past the edge of a stretched Title.
-        for column, width in _COLUMN_WIDTHS.items():
-            self.tree.column(column, width=width)
+        self._fit_columns()
+
+    def _fit_columns(self) -> None:
+        """Size each shown column to its heading and text, and give Title what is left.
+
+        Only the last column stretches with the list. If Title stretched, it would take back the
+        space from any separator the user drags, so the separators would snap back.
+        """
+        if not self.tree.winfo_ismapped():
+            # Before the list is on screen it has no width to share out; fit again once it is.
+            self.tree.bind("<Map>", lambda _: (self.tree.unbind("<Map>"), self._fit_columns()))
+        columns = tuple(self.tree["displaycolumns"])
+        style = ttk.Style(self.tree)
+        cell_font = tkfont.nametofont(style.lookup("Treeview", "font") or "TkDefaultFont", root=self.root)
+        heading_font = style.lookup("Treeview.Heading", "font") or "TkHeadingFont"
+        heading_font = tkfont.Font(root=self.root, font=heading_font)
+        scale = self.root.winfo_fpixels("1i") / 96
+        padding = round(24 * scale)
+        rows = [self.tree.item(row, "values") for row in self.tree.get_children()]
+        widths = {}
+        for column in columns:
+            index = _ALL_COLUMNS.index(column)
+            texts = [str(values[index]) for values in rows if len(values) > index]
+            heading = heading_font.measure(_HEADINGS[column] + _SORT_ARROWS[0])
+            text = max((cell_font.measure(t) for t in texts), default=0)
+            low, high = (round(limit * scale) for limit in _COLUMN_LIMITS[column])
+            widths[column] = max(low, min(high, max(heading, text) + padding))
+        room = self.tree.winfo_width() - sum(width for column, width in widths.items() if column != "title")
+        if self.tree.winfo_ismapped():
+            # Title takes the rest of the list, down to its least width; the border keeps 2 pixels.
+            title_low = round(_COLUMN_LIMITS["title"][0] * scale)
+            widths["title"] = max(title_low, room - 2)
+            # Still too wide: take the excess from the other columns, each down to its least width.
+            excess = sum(widths.values()) - (self.tree.winfo_width() - 2)
+            slack = {c: widths[c] - round(_COLUMN_LIMITS[c][0] * scale) for c in columns if c != "title"}
+            total = sum(slack.values())
+            if excess > 0 and total > 0:
+                for column, spare in slack.items():
+                    widths[column] -= min(spare, -(-excess * spare // total))
+        for column in columns:
+            self.tree.column(column, width=widths[column], stretch=column == columns[-1])
+
+    def _sort_by(self, column: str) -> None:
+        """Sort by the clicked heading; a second click on the same heading reverses the order."""
+        if self.sort_column == column:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_column, self.sort_reverse = column, False
+        self._show_sort_arrow()
+        self._show_items(fit=False)
+
+    def _show_sort_arrow(self) -> None:
+        for column in _ALL_COLUMNS:
+            arrow = _SORT_ARROWS[self.sort_reverse] if column == self.sort_column else ""
+            self.tree.heading(column, text=_HEADINGS[column] + arrow)
 
     def _select_destination(self, destination: str) -> None:
         if not self.busy and self.destination != destination:
@@ -670,20 +729,30 @@ class App:
             return "Sign in to see your Fab library."
         return f"{len(self.items)} items with Unreal Engine builds."
 
-    def _show_items(self) -> None:
+    def _show_items(self, *, fit: bool = True) -> None:
+        """Fill the list; fit=False keeps the column widths, as when only the order changes."""
         selected = {item.asset_id for item in self.selected_items()}
         search = self.search_var.get().strip()
-        visible = find_items(self.items, search) if search else self.items
+        visible = _search(self.items, search) if search else self.items
         self.tree.delete(*self.tree.get_children())
         self.rows, self.row_ids = {}, {}
-        for index, item in enumerate(visible):
+        rows = []
+        for item in visible:
             job = self.jobs.latest(item.asset_id)
-            values = (item.title, _type_text(item), self._installed_text(item), _job_text(job) if job else "")
+            values = (
+                item.title, item.seller, ", ".join(item.categories), _type_text(item), _engines_text(item),
+                self._installed_text(item), _job_text(job) if job else "",
+            )
+            rows.append((values, item))
+        rows = _sorted_rows(rows, _ALL_COLUMNS.index(self.sort_column), self.sort_reverse)
+        for index, (values, item) in enumerate(rows):
             row = self.tree.insert("", "end", values=values, tags=("stripe",) if index % 2 else ())
             self.rows[row] = item
             self.row_ids[item.asset_id] = row
             if item.asset_id in selected:
                 self.tree.selection_add(row)
+        if fit:
+            self._fit_columns()
         self._item_selected()
 
     def _installed_text(self, item: LibraryItem) -> str:
@@ -1124,6 +1193,36 @@ def _set_scrollbar(scrollbar: ttk.Scrollbar, first: str, last: str) -> None:
     else:
         scrollbar.grid()
     scrollbar.set(first, last)
+
+
+def _search(items: list[LibraryItem], search: str) -> list[LibraryItem]:
+    """Like find_items, but a seller's name finds their items too."""
+    found = {item.asset_id for item in find_items(items, search)}
+    needle = search.casefold()
+    return [item for item in items if item.asset_id in found or needle in item.seller.casefold()]
+
+
+def _engines_text(item: LibraryItem) -> str:
+    """UE_5.1 to UE_5.4 reads as 5.1-5.4; one version as 5.3."""
+    versions = [version.removeprefix("UE_") for version in item.engine_versions]
+    if not versions:
+        return ""
+    return versions[0] if len(versions) == 1 else f"{versions[0]}\u2013{versions[-1]}"
+
+
+def _sorted_rows(rows: list[tuple[tuple[str, ...], Any]], index: int, reverse: bool) -> list:
+    """Order rows by one column, ties by title; empty cells go last whichever way it is sorted.
+
+    Engines sort by the newest version, as numbers, so 5.10 comes after 5.9.
+    """
+    def key(row):
+        values, item = row
+        if _ALL_COLUMNS[index] == "engines" and isinstance(item, LibraryItem) and item.engine_versions:
+            return (engine_sort_key(item.engine_versions[-1]), values[0].casefold())
+        return (values[index].casefold(), values[0].casefold())
+
+    filled = sorted((row for row in rows if row[0][index]), key=key, reverse=reverse)
+    return filled + sorted((row for row in rows if not row[0][index]), key=key)
 
 
 def _type_text(item: LibraryItem) -> str:

@@ -31,8 +31,9 @@ Download Fab Marketplace assets you own for any engine version without Epic Game
 1. Click **Open Epic login** and sign in. The page then shows JSON text: copy the whole page
    (Ctrl+A, Ctrl+C, or ⌘A, ⌘C on macOS) or just the `authorizationCode` value, paste it into the
    window and click **Sign in**.
-2. Search your library, select an item and pick an engine version. Ctrl+click or Shift+click
-   (⌘-click on macOS) selects several items; each then gets its default engine version.
+2. Search your library by title or seller, select an item and pick an engine version. Ctrl+click
+   or Shift+click (⌘-click on macOS) selects several items; each then gets its default engine
+   version. Click a column heading to sort by it; click it again to reverse the order.
 3. Under **Save to**, choose a destination:
    - **Folder** (recommended): **Download** saves the build to `<folder>\<title> <engine>`.
    - **Project:** pick a `.uproject`. **Add to project** puts a code plugin in `Plugins` or

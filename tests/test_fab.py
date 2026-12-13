@@ -62,6 +62,11 @@ class LibraryItemTests(unittest.TestCase):
         self.assertEqual(item.asset_id, "asset1")
         self.assertEqual(item.namespace, "ns1")
         self.assertEqual(item.distribution_method, "CODE_PLUGIN")
+        self.assertEqual(item.seller, "", "missing from this response")
+        self.assertEqual(parse_library_item({**_raw_item(), "seller": "Moth"}).seller, "Moth")
+        self.assertEqual(item.categories, ())
+        raw = {**_raw_item(), "categories": [{"id": "1", "name": "Humans"}, {"id": "2"}, {"id": "3", "name": "Sci-Fi"}]}
+        self.assertEqual(parse_library_item(raw).categories, ("Humans", "Sci-Fi"))
         self.assertEqual(item.engine_versions, ["UE_5.1", "UE_5.2", "UE_5.3"])
         self.assertEqual(item.version_for("UE_5.1"), ProjectVersion("art52", ("UE_5.2", "UE_5.1")))
         self.assertIsNone(item.version_for("UE_5.4"))

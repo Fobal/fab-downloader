@@ -9,6 +9,7 @@ from unittest import mock
 
 from fabdl import gui
 from fabdl.download import DownloadCancelled
+from fabdl.fab import LibraryItem, ProjectVersion
 from fabdl.gui import ENGINE, FOLDER, PROJECT, App, default_engine
 from fabdl.install import RECORD_FILE, ContentResult, InstalledPlugin, InstallRecord, InstallResult, PluginTarget
 from fabdl.manifest import Manifest
@@ -18,8 +19,8 @@ from fabdl.workflow import UpdateStatus
 
 from .fakes import FakeHttp, MemoryStore, make_plugin, make_project, token_response
 
-ALL_COLUMNS = ("title", "type", "installed")
-FOLDER_COLUMNS = ("title", "type")
+ALL_COLUMNS = ("title", "seller", "category", "type", "engines", "installed")
+FOLDER_COLUMNS = ("title", "seller", "category", "type", "engines")
 
 
 def _library_page():
@@ -28,6 +29,8 @@ def _library_page():
             "assetId": asset_id,
             "assetNamespace": "ns",
             "title": title,
+            "seller": {"a1": "Zeta Tools", "a2": "Alpha Studio"}.get(asset_id, ""),
+            "categories": [{"id": "c1", "name": "Tools"}] if asset_id == "a1" else [],
             "distributionMethod": "CODE_PLUGIN",
             "projectVersions": [{"artifactId": f"{asset_id}-{e}", "engineVersions": [e]} for e in engines],
         }
@@ -135,6 +138,65 @@ class LibraryTests(AppTestCase):
         self.assertFalse(self._shown(app.updates_button))
         self.assertFalse(self._enabled(app.action_button), "no item selected")
         self.assertFalse(self._enabled(app.project_button))
+
+    def test_shows_the_seller(self):
+        app = self._signed_in_app()
+
+        self.assertEqual([values[1] for values in self._rows(app)], ["Zeta Tools", "Alpha Studio"])
+
+    def test_search_finds_a_seller(self):
+        app = self._signed_in_app()
+        app.search_var.set("alpha")
+        self._settle(app)
+
+        self.assertEqual(self._titles(app), ["Logic Driver"])
+
+    def test_heading_click_sorts_and_a_second_click_reverses(self):
+        app = self._signed_in_app()
+        app.tree.selection_set(app.tree.get_children()[0])  # Flow Graph
+        self._settle(app)
+
+        app._sort_by("seller")
+        self.assertEqual(self._titles(app), ["Logic Driver", "Flow Graph"])
+        self.assertEqual(app.tree.heading("seller", "text"), "Seller \u25b2")
+        self.assertEqual(app.tree.heading("title", "text"), "Title")
+        self.assertEqual([app.rows[row].title for row in app.tree.selection()], ["Flow Graph"], "keeps the selection")
+
+        app._sort_by("seller")
+        self.assertEqual(self._titles(app), ["Flow Graph", "Logic Driver"])
+        self.assertEqual(app.tree.heading("seller", "text"), "Seller \u25bc")
+
+    def test_shows_category_and_engine_range(self):
+        app = self._signed_in_app()
+
+        self.assertEqual([values[2:5] for values in self._rows(app)], [
+            ("Tools", "Code plugin", "5.2\u20135.3"), ("", "Code plugin", "5.1\u20135.2"),
+        ])
+
+    def test_engines_sort_by_the_newest_version_as_numbers(self):
+        def row(title, *engines):
+            item = LibraryItem(title, "ns", title, "", (ProjectVersion("x", engines),) if engines else ())
+            return ((title, "", "", "", gui._engines_text(item), "", ""), item)
+
+        rows = [row("Nine", "UE_5.9"), row("Ten", "UE_5.10"), row("None"), row("Old", "UE_4.27", "UE_5.0")]
+        self.assertEqual([r[0][4] for r in rows[:2]], ["5.9", "5.10"])
+        order = gui._sorted_rows(rows, gui._ALL_COLUMNS.index("engines"), False)
+        self.assertEqual([r[0][0] for r in order], ["Old", "Nine", "Ten", "None"])
+
+    def test_empty_cells_sort_last_both_ways(self):
+        rows = [(("B", ""), "b"), (("A", "y"), "a"), (("C", "x"), "c")]
+        self.assertEqual([r[1] for r in gui._sorted_rows(rows, 1, False)], ["c", "a", "b"])
+        self.assertEqual([r[1] for r in gui._sorted_rows(rows, 1, True)], ["a", "c", "b"])
+
+    def test_only_the_last_column_stretches(self):
+        # A stretching Title would take back the space from a dragged separator, so it snapped back.
+        self.root.deiconify()
+        app = self._signed_in_app()
+        self.root.update()
+
+        columns = tuple(app.tree["displaycolumns"])
+        self.assertEqual([bool(int(app.tree.column(c, "stretch"))) for c in columns], [False, False, False, False, True])
+        self.assertGreater(app.tree.column("title", "width"), app.tree.column("type", "width"), "Title gets the room")
 
     def test_search_filters_the_list(self):
         app = self._signed_in_app()
@@ -258,7 +320,7 @@ class DestinationTests(AppTestCase):
         self.assertIn("source build", app.engine_label["text"])
         self.assertEqual(app.action_button["text"], "Add to project")
         self.assertEqual(tuple(app.tree["displaycolumns"]), ALL_COLUMNS)
-        self.assertEqual(self._rows(app)[0], ("Flow Graph", "Code plugin", "UE_5.3", ""))
+        self.assertEqual(self._rows(app)[0], ("Flow Graph", "Zeta Tools", "Tools", "Code plugin", "5.2\u20135.3", "UE_5.3", ""))
         self.assertTrue(self._shown(app.updates_button))
         self.assertTrue(self._enabled(app.updates_button))
         self.assertFalse(self._enabled(app.folder_entry))
@@ -395,7 +457,7 @@ class InstallTests(AppTestCase):
         )
         self.assertEqual(app.result_folder, folder)
         self.assertTrue(self._shown(app.open_button))
-        self.assertEqual(self._rows(app)[0][2], "UE_5.3 - up to date")
+        self.assertEqual(self._rows(app)[0][5], "UE_5.3 - up to date")
         self.assertEqual(app.engine_var.get(), "UE_5.3")
 
     def test_asks_before_installing_another_engines_build(self):
@@ -418,7 +480,7 @@ class InstallTests(AppTestCase):
             self._settle(app)
 
         self.assertEqual([r.asset_id for r in check.call_args.args[2]], ["a1"])
-        self.assertEqual(self._rows(app)[0][2], "UE_5.3 - update available")
+        self.assertEqual(self._rows(app)[0][5], "UE_5.3 - update available")
         self.assertEqual(app.status_var.get(), "1 update available. Select the plugin and install it again.")
 
 
@@ -550,7 +612,7 @@ class QueueTests(AppTestCase):
         self._settle(app)
 
     def _status(self, app, title):
-        return next(values[3] for values in self._rows(app) if values[0] == title)
+        return next(values[6] for values in self._rows(app) if values[0] == title)
 
     def test_queues_items_while_one_downloads(self):
         app = self._queue_app()
@@ -674,7 +736,7 @@ class MultiSelectTests(AppTestCase):
             ("Logic Driver", "a2-UE_5.2", self.temp / "Logic Driver UE_5.2"),
         ])
         self.assertEqual(app.status_var.get(), "2 of 2 done.")
-        self.assertEqual([values[3] for values in self._rows(app)], ["Done · UE_5.3", "Done · UE_5.2"])
+        self.assertEqual([values[6] for values in self._rows(app)], ["Done · UE_5.3", "Done · UE_5.2"])
 
     def test_keeps_the_selection_when_the_list_is_redrawn(self):
         app = self._signed_in_app()
@@ -753,7 +815,7 @@ class EngineDestinationTests(AppTestCase):
         self._select(app, "Flow Graph")
 
         self.assertEqual(app.engine_var.get(), "UE_5.3", "the engine's version")
-        self.assertEqual(self._rows(app)[0][2], "UE_5.3", "plugins installed in that engine")
+        self.assertEqual(self._rows(app)[0][5], "UE_5.3", "plugins installed in that engine")
         self.assertEqual(Settings.load(self.settings_path).engine_dir, str(engines[1].root))
 
         def fake_install(http, session, item, version, engine, *, on_manifest, report, stop):
