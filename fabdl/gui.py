@@ -181,6 +181,15 @@ class App:
         root.columnconfigure(0, weight=1)
         root.rowconfigure(3, weight=1)
         self.fonts = _apply_theme(root)
+        _use_select_all_shortcut(root)
+        self.entry_menu = tk.Menu(root, tearoff=False)
+        for label, event in (("Cut", "<<Cut>>"), ("Copy", "<<Copy>>"), ("Paste", "<<Paste>>"), ("Select all", "<<SelectAll>>")):
+            self.entry_menu.add_command(label=label, command=partial(self._entry_menu_command, event))
+        self.entry_menu_widget: ttk.Entry | None = None  # The field the menu was opened on.
+        # Tk 8.6 on macOS reports the right button as button 2 and Tk 9 as button 3; Control-click
+        # means the same there.
+        for sequence in ("<Button-2>", "<Button-3>", "<Control-Button-1>") if _MACOS else ("<Button-3>",):
+            root.bind_class("TEntry", sequence, self._show_entry_menu, add="+")
 
         header = ttk.Frame(root, style="Header.TFrame", padding=(16, 10))
         header.grid(row=0, column=0, sticky="ew")
@@ -211,6 +220,7 @@ class App:
         self.code_entry = ttk.Entry(self.sign_in_frame, textvariable=self.code_var)
         self.code_entry.grid(row=3, column=0, sticky="ew", pady=(8, 0))
         self.code_entry.bind("<Return>", lambda _: self._sign_in())
+        self.code_entry.bind("<<Paste>>", lambda _: self._paste_code())
         self.sign_in_button = ttk.Button(self.sign_in_frame, text="Sign in", command=self._sign_in)
         self.sign_in_button.grid(row=3, column=1, padx=(8, 0), pady=(8, 0))
         self.sign_in_frame.grid_remove()
@@ -464,6 +474,39 @@ class App:
 
     def _show_about(self) -> None:
         messagebox.showinfo(TITLE, f"{TITLE} {__version__}\n\n{_REPO_URL}", parent=self.root)
+
+    def _paste_code(self) -> None:
+        """Make a paste replace the field, then cut what was pasted down to the code.
+
+        The field is emptied here and Tk's own binding then pastes, so the app itself still
+        never reads the clipboard.
+        """
+        self.code_var.set("")
+        self.root.after_idle(self._keep_only_code)
+
+    def _keep_only_code(self) -> None:
+        try:
+            code = auth.parse_authorization_code(self.code_var.get())
+        except auth.AuthError:
+            return  # Keep the pasted text; Sign in then says what is wrong with it.
+        self.code_var.set(code)
+        self.code_entry.icursor("end")
+
+    def _show_entry_menu(self, event: tk.Event) -> None:
+        widget = event.widget
+        if not isinstance(widget, ttk.Entry) or widget.instate(["disabled"]):
+            return
+        editable = not widget.instate(["readonly"])
+        has_selection = bool(widget.selection_present())
+        self.entry_menu_widget = widget
+        widget.focus_set()
+        for label, enabled in (("Cut", editable and has_selection), ("Copy", has_selection), ("Paste", editable)):
+            self.entry_menu.entryconfigure(label, state="normal" if enabled else "disabled")
+        self.entry_menu.tk_popup(event.x_root, event.y_root)
+
+    def _entry_menu_command(self, event: str) -> None:
+        if self.entry_menu_widget is not None and self.entry_menu_widget.winfo_exists():
+            self.entry_menu_widget.event_generate(event)
 
     def _sign_in(self) -> None:
         if self.busy:
@@ -1522,6 +1565,20 @@ def font_size(points: int) -> int:
     as tall there. 10 becomes 13, the macOS system font size.
     """
     return round(points * 96 / 72) if _MACOS else points
+
+
+def _use_select_all_shortcut(root: tk.Tk) -> None:
+    """Make Ctrl+A select all text in fields on Linux, as it does on Windows.
+
+    Tk on X11 follows Emacs there: Ctrl+A moves to the start of the line and select all is
+    Ctrl+/, so Ctrl+A then Ctrl+V pastes in front of the old text instead of replacing it.
+    Home still moves to the start.
+    """
+    if root.tk.call("tk", "windowingsystem") != "x11":
+        return
+    keys = ("<Control-Key-a>", "<Control-Lock-Key-A>")
+    root.event_delete("<<LineStart>>", *keys)
+    root.event_add("<<SelectAll>>", *keys)
 
 
 def _enable(widget: ttk.Widget, enabled: bool) -> None:

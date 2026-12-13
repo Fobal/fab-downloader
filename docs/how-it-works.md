@@ -16,7 +16,8 @@
   `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` and
   `/etc/ssl/cert.pem`. Setting `SSL_CERT_FILE` or `SSL_CERT_DIR` turns this off.
 - **Clipboard:** Fab Downloader never reads the clipboard. You paste the login page into the
-  window yourself, and it signs in only when you click **Sign in**.
+  window yourself, and it signs in only when you click **Sign in**. A paste into the sign-in
+  field replaces what it held, and the field then keeps just the code.
 - **Settings:** the window remembers the destination, folder, project, engine and engine
   version in `settings.json` next to the session.
 
