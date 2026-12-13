@@ -790,6 +790,23 @@ class MultiSelectTests(AppTestCase):
         self.assertIn("Logic Driver", ask.call_args.args[1])
         self.assertEqual([c.args[2].title for c in add.call_args_list], ["Flow Graph"])
 
+    def test_each_installs_notes_are_shown_when_the_run_ends(self):
+        app = self._project_app()
+        self._select_all(app)
+        backup = self.temp / "Backup"
+        info = self._patch(gui.messagebox, "showinfo")
+
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(gui.workflow, "add_to_project", return_value=ContentResult(app.project, [], 0, backup, 0)):
+            app._start_action()
+            self._settle(app)
+
+        self.assertEqual(app.status_var.get(), "2 of 2 done.", "the summary replaced each job's own lines")
+        self.assertEqual(info.call_args.args[1].splitlines()[2:], [
+            f"Flow Graph (UE_5.3): Files it replaced were moved to {backup}",
+            f"Logic Driver (UE_5.2): Files it replaced were moved to {backup}",
+        ])
+
 
 class EngineDestinationTests(AppTestCase):
     def _engines(self):

@@ -1056,7 +1056,7 @@ class App:
 
     def _job_succeeded(self, job: Job, result: Any) -> None:
         self.jobs.finish(job, DONE)
-        job.on_done(result)
+        job.notes = job.on_done(result)
         self._job_ended(job)
 
     def _job_failed(self, job: Job, error: Exception) -> None:
@@ -1111,6 +1111,10 @@ class App:
         if failed:
             lines = [f"{job.title} ({job.engine}): {job.error}" for job in failed]
             messagebox.showerror(TITLE, "These could not be saved:\n\n" + "\n".join(lines), parent=self.root)
+        # A single job leaves its notes in the status line; here the summary has replaced them.
+        notes = [f"{job.title} ({job.engine}): {note}" for job in done for note in job.notes]
+        if notes:
+            messagebox.showinfo(TITLE, "Done, with this left to know:\n\n" + "\n".join(notes), parent=self.root)
 
     def _show_job_text(self) -> None:
         """What the running job is doing, and how many wait behind it."""
@@ -1124,10 +1128,11 @@ class App:
         if row is not None and self.jobs.latest(job.asset_id) is job:
             self.tree.set(row, "status", _job_text(job))
 
-    def _download_finished(self, out_dir: Path, paths: list[Path]) -> None:
+    def _download_finished(self, out_dir: Path, paths: list[Path]) -> list[str]:
         folders = workflow.folders_with_plugins(paths)
         lines = [f"Saved to {out_dir}", *(f"Plugin folder: {folder}" for folder in folders)]
         self._show_result(folders[0] if len(folders) == 1 else out_dir, lines)
+        return []  # A download leaves nothing to do.
 
     def _confirm_engine(self, item: LibraryItem, build_version: str, target_version: str, target_name: str) -> bool:
         """Ask before installing a build made for another engine version."""
@@ -1138,15 +1143,18 @@ class App:
             parent=self.root,
         )
 
-    def _install_finished(self, result: InstallResult | ContentResult) -> None:
+    def _install_finished(self, result: InstallResult | ContentResult) -> list[str]:
+        """Show what the install did. Returns its notes: what was backed up, and what to build or enable."""
         if isinstance(result, ContentResult):
             folder = result.folders[0] if len(result.folders) == 1 else result.project.root / "Content"
         else:
             folder = result.plugin.folder
             record = result.plugin.record
             self.updates[record.asset_id] = UpdateStatus(record, record.artifact_id, record.build_version)
-        self._show_result(folder, workflow.result_lines(result))
+        lines = workflow.result_lines(result)
+        self._show_result(folder, lines)
         self._scan_installed()
+        return lines[1:]  # The first line only says where it went.
 
     def _check_updates(self) -> None:
         records = [plugin.record for plugin in self.installed.values()]

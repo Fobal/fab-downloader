@@ -9,7 +9,7 @@ the window only shows it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Hashable
 
@@ -25,11 +25,12 @@ class Job:
     key: Hashable  # Two jobs with the same key would write to the same place.
     place: Path  # The folder, project or engine the job saves into, for Open folder.
     work: Callable[[Any, dict[str, Any]], Any]  # On the worker thread: (session, progress callbacks).
-    on_done: Callable[[Any], None]  # On the main thread, with what work returned.
+    on_done: Callable[[Any], list[str]]  # On the main thread, with what work returned. Returns the job's notes.
     state: str = QUEUED
     done: int = 0
     total: int = 0
     error: str = ""
+    notes: list[str] = field(default_factory=list)  # What is left to know or do once it is done.
 
     def describe(self) -> str:
         if self.state != RUNNING:

@@ -7,7 +7,7 @@ from fabdl.jobs import CANCELLED, DONE, FAILED, QUEUED, RUNNING, Job, JobQueue
 
 
 def _job(asset_id="a1", key=None):
-    return Job(asset_id, asset_id.upper(), "UE_5.3", key or asset_id, Path("out"), lambda s, c: None, lambda r: None)
+    return Job(asset_id, asset_id.upper(), "UE_5.3", key or asset_id, Path("out"), lambda s, c: None, lambda r: [])
 
 
 class JobQueueTests(unittest.TestCase):
