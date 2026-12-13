@@ -32,6 +32,8 @@ LOGIN_URL = "https://www.epicgames.com/id/login?redirectUrl=" + quote(
 _REFRESH_MARGIN = timedelta(minutes=10)
 # Epic's codes are 32 hex characters; any alphanumeric code is accepted in case that changes.
 _CODE_RE = re.compile(r"[A-Za-z0-9]+")
+# The label, an optional closing quote, a colon, tab or spaces, then the quoted code.
+_LABELED_CODE_RE = re.compile(r"""authorizationCode["']?[\s:]*["']([A-Za-z0-9]+)["']""")
 
 
 class AuthError(Exception):
@@ -157,13 +159,21 @@ def logout(http: HttpClient, store: SessionStore) -> bool:
 
 
 def parse_authorization_code(text: str) -> str:
-    """Accept the bare code or the whole JSON page Epic shows after signing in."""
+    """Accept the bare code or the whole JSON page Epic shows after signing in.
+
+    A copy of the page that is not plain JSON, such as the key and value lines a browser's JSON
+    viewer copies, counts too when it holds "authorizationCode" followed by a quoted code.
+    """
     text = text.strip()
+    code: object = None
     if text.startswith("{"):
         try:
             code = json.loads(text).get("authorizationCode")
         except (ValueError, AttributeError):
-            code = None
+            match = _LABELED_CODE_RE.search(text)
+            code = match.group(1) if match else None
+    elif match := _LABELED_CODE_RE.search(text):
+        code = match.group(1)
     else:
         code = text.strip("\"' ")
     if not isinstance(code, str) or not _CODE_RE.fullmatch(code):
