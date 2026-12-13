@@ -41,6 +41,7 @@ class LibraryItem:
     project_versions: tuple[ProjectVersion, ...]
     seller: str = ""
     categories: tuple[str, ...] = ()
+    listing_url: str = ""  # The item's page on Fab; empty when Fab gave none.
 
     @property
     def engine_versions(self) -> list[str]:
@@ -91,7 +92,13 @@ def parse_library_item(raw: dict) -> LibraryItem:
         project_versions=versions,
         seller=raw.get("seller") or "",
         categories=tuple(c["name"] for c in raw.get("categories") or () if isinstance(c, dict) and c.get("name")),
+        listing_url=_listing_url(raw.get("url")),
     )
+
+
+def _listing_url(url: object) -> str:
+    """Keep the url only if it is a page on Fab, as the GUI opens it in the browser."""
+    return url if isinstance(url, str) and url.startswith(f"{FAB_HOST}/") else ""
 
 
 def list_library(http: HttpClient, session: Session) -> list[LibraryItem]:

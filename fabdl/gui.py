@@ -263,7 +263,10 @@ class App:
         self.tree.bind("<Double-Button-1>", self._tree_double_clicked)
         for button in ("<Button-2>", "<Control-Button-1>", "<Button-3>") if _MACOS else ("<Button-3>",):
             self.tree.bind(button, self._show_column_menu, add="+")
+            self.tree.bind(button, self._show_row_menu, add="+")
         self.column_menu = tk.Menu(root, tearoff=False)
+        self.row_menu = tk.Menu(root, tearoff=False)
+        self.row_menu.add_command(label="Open on Fab")  # Its command is set for the row clicked.
         # Kept for as long as the menu: an entry loses its tick when its variable is garbage-collected.
         self.column_shown = {column: tk.BooleanVar(root) for column in _ALL_COLUMNS if column != "title"}
         self.cell_tip = Tooltip(self.tree, self._cell_tip_text)
@@ -670,8 +673,12 @@ class App:
         return best
 
     def _tree_double_clicked(self, event: tk.Event) -> str | None:
-        """Double-clicking a separator fits the column to its left to its text."""
-        if self.tree.identify_region(event.x, event.y) != "separator":
+        """Double-clicking a row opens its page on Fab; a separator fits the column to its left to its text."""
+        region = self.tree.identify_region(event.x, event.y)
+        if region == "cell":
+            self._open_listing(self.rows.get(self.tree.identify_row(event.y)))
+            return "break"
+        if region != "separator":
             return None
         column = self._separator_column(event.x)
         if column and column != tuple(self.tree["displaycolumns"])[-1]:
@@ -693,11 +700,27 @@ class App:
             menu.add_checkbutton(label=self._heading(column), variable=shown, command=partial(self._toggle_column, column))
         menu.add_separator()
         menu.add_command(label="Reset column widths", command=self._reset_widths)
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        _popup(menu, event)
         return "break"
+
+    def _show_row_menu(self, event: tk.Event) -> str | None:
+        """Right-clicking a row offers to open its page on Fab."""
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return None
+        row = self.tree.identify_row(event.y)
+        item = self.rows.get(row)
+        if item is None:
+            return None
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)  # Shows which row the menu is for.
+        state = "normal" if item.listing_url else "disabled"
+        self.row_menu.entryconfigure(0, state=state, command=partial(self._open_listing, item))
+        _popup(self.row_menu, event)
+        return "break"
+
+    def _open_listing(self, item: LibraryItem | None) -> None:
+        if item is not None and item.listing_url:
+            webbrowser.open(item.listing_url)
 
     def _toggle_column(self, column: str) -> None:
         hidden = self.settings.hidden_columns
@@ -1441,6 +1464,14 @@ def _set_scrollbar(scrollbar: ttk.Scrollbar, first: str, last: str) -> None:
     else:
         scrollbar.grid()
     scrollbar.set(first, last)
+
+
+def _popup(menu: tk.Menu, event: tk.Event) -> None:
+    """Show the menu at the pointer."""
+    try:
+        menu.tk_popup(event.x_root, event.y_root)
+    finally:
+        menu.grab_release()
 
 
 def _search(items: list[LibraryItem], search: str) -> list[LibraryItem]:

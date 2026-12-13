@@ -56,7 +56,8 @@ Items are saved one at a time. While one downloads, select more and click **Add 
 
 The list remembers its sort order and column widths. Double-click a heading's separator to fit
 that column, right-click a heading to hide or show columns, and rest the pointer on cut-off text
-to read all of it, or on a greyed-out button to see what it is waiting for.
+to read all of it, or on a greyed-out button to see what it is waiting for. Double-click an item,
+or right-click it and choose **Open on Fab**, to open its page on Fab in your browser.
 
 The **Downloaded** column (**Installed** for a project or engine) lists the engine versions of
 each item that Fab Downloader saved there: the builds in the download folder, or the plugins

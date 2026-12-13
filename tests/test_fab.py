@@ -71,6 +71,15 @@ class LibraryItemTests(unittest.TestCase):
         self.assertEqual(item.version_for("UE_5.1"), ProjectVersion("art52", ("UE_5.2", "UE_5.1")))
         self.assertIsNone(item.version_for("UE_5.4"))
 
+    def test_keeps_only_a_listing_url_on_fab(self):
+        page = "https://www.fab.com/listings/1f65d477-f44e-4ccb-95c1-788c99e33b56"
+
+        self.assertEqual(parse_library_item({**_raw_item(), "url": page}).listing_url, page)
+        self.assertEqual(parse_library_item(_raw_item()).listing_url, "", "missing from this response")
+        for url in ("https://www.fab.com.evil.example/listings/x", "file:///C:/Windows/notepad.exe", None, 3):
+            with self.subTest(url=url):
+                self.assertEqual(parse_library_item({**_raw_item(), "url": url}).listing_url, "")
+
     def test_tolerates_missing_versions(self):
         raw = _raw_item()
         raw["projectVersions"] = None

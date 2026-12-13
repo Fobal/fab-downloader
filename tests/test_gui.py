@@ -21,6 +21,7 @@ from fabdl.workflow import UpdateStatus
 from .fakes import FakeHttp, MemoryStore, make_plugin, make_project, token_response
 
 LIBRARY_COLUMNS = ("title", "seller", "category", "type", "engines", "present")
+FLOW_GRAPH_PAGE = "https://www.fab.com/listings/flow-graph"
 
 
 def _library_page():
@@ -33,6 +34,7 @@ def _library_page():
             "categories": [{"id": "c1", "name": "Tools"}] if asset_id == "a1" else [],
             "distributionMethod": "CODE_PLUGIN",
             "projectVersions": [{"artifactId": f"{asset_id}-{e}", "engineVersions": [e]} for e in engines],
+            **({"url": FLOW_GRAPH_PAGE} if asset_id == "a1" else {}),
         }
 
     return {"cursors": {}, "results": [
@@ -1361,6 +1363,49 @@ class TableTests(AppTestCase):
         entries = [i for i in range(menu.index("end") + 1) if menu.type(i) == "checkbutton"]
         ticked = {menu.entrycget(i, "label"): self.root.getboolean(self.root.getvar(str(menu.entrycget(i, "variable")))) for i in entries}
         self.assertEqual(ticked, {"Seller": True, "Category": False, "Type": True, "Engines": True})
+
+    def _on_row(self, app, asset_id):
+        """Point at the item's row: the hidden test window has no layout for Tk to look up."""
+        row = app.row_ids[asset_id]
+        return mock.patch.multiple(
+            app.tree, identify_region=mock.Mock(return_value="cell"), identify_row=mock.Mock(return_value=row)
+        )
+
+    def test_double_clicking_a_row_opens_its_page(self):
+        app = self._signed_in_app()
+        browser = self._patch(gui.webbrowser, "open")
+
+        with self._on_row(app, "a1"):
+            self.assertEqual(app._tree_double_clicked(mock.Mock(x=5, y=30)), "break")
+
+        browser.assert_called_once_with(FLOW_GRAPH_PAGE)
+
+    def test_row_menu_opens_the_clicked_page_and_selects_its_row(self):
+        app = self._signed_in_app()
+        app.tree.selection_set(app.row_ids["a2"])
+        browser = self._patch(gui.webbrowser, "open")
+        popup = self._patch(app.row_menu, "tk_popup")
+
+        with self._on_row(app, "a1"):
+            self.assertEqual(app._show_row_menu(mock.Mock(x=5, y=30, x_root=10, y_root=20)), "break")
+
+        popup.assert_called_once_with(10, 20)
+        self.assertEqual(app.tree.selection(), (app.row_ids["a1"],))
+        self.assertEqual(str(app.row_menu.entrycget(0, "state")), "normal")
+        app.row_menu.invoke(0)
+        browser.assert_called_once_with(FLOW_GRAPH_PAGE)
+
+    def test_row_menu_greys_out_an_item_without_a_page(self):
+        app = self._signed_in_app()
+        browser = self._patch(gui.webbrowser, "open")
+        self._patch(app.row_menu, "tk_popup")
+
+        with self._on_row(app, "a2"):
+            app._show_row_menu(mock.Mock(x=5, y=30, x_root=10, y_root=20))
+            app._tree_double_clicked(mock.Mock(x=5, y=30))
+
+        self.assertEqual(str(app.row_menu.entrycget(0, "state")), "disabled")
+        browser.assert_not_called()
 
     def test_reset_forgets_widths(self):
         app = self._shown_app()
