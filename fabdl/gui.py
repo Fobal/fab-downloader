@@ -184,8 +184,10 @@ class App:
         scale = ui_scale(root)
         root.minsize(round(760 * scale), round(640 * scale))
         # A set size keeps the window still when the Status column or the sign-in steps appear;
-        # otherwise Tk resizes it to fit whatever its widgets ask for.
-        root.geometry(f"{round(900 * scale)}x{round(720 * scale)}")
+        # otherwise Tk resizes it to fit whatever its widgets ask for. It has room for every list
+        # column at its usual fitted width, but takes at most nine tenths of a small or scaled-up screen.
+        width = min(round(1200 * scale), root.winfo_screenwidth() * 9 // 10)
+        root.geometry(f"{width}x{round(720 * scale)}")
         root.columnconfigure(0, weight=1)
         root.rowconfigure(3, weight=1)
         self.fonts = _apply_theme(root)
