@@ -254,7 +254,7 @@ class App:
         for column in _ALL_COLUMNS:
             self.tree.heading(column, anchor="w", command=partial(self._sort_by, column))
             self.tree.column(column, width=_COLUMN_LIMITS[column][0], stretch=False)
-        self._show_sort_arrow()
+        # The heading texts are set by _apply_destination, as one of them depends on the destination.
         self.tree.tag_configure("stripe", background=_HEADER)
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", lambda _: self._item_selected())
