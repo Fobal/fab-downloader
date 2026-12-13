@@ -34,6 +34,10 @@ class Settings:
     custom_engines: list[str] = field(default_factory=list)  # Engine folders added with the ... button.
     download_folder: str = ""
     engine_version: str = ""
+    sort_column: str = "title"  # The library list's sort, and the heading clicked for it.
+    sort_descending: bool = False
+    column_widths: dict[str, int] = field(default_factory=dict)  # Set by dragging or double-clicking, at 96 dpi.
+    hidden_columns: list[str] = field(default_factory=list)  # Hidden with the headings' right-click menu.
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> Settings:
@@ -47,11 +51,21 @@ class Settings:
         values = {}
         for f in fields(cls):
             value = data.get(f.name)
-            expected = type(getattr(defaults, f.name))  # str, or list of str
-            if isinstance(value, expected) and (expected is str or all(isinstance(v, str) for v in value)):
+            if _valid(value, getattr(defaults, f.name)):
                 values[f.name] = value
         return cls(**values)
 
     def save(self, path: Path = SETTINGS_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+
+
+def _valid(value: object, default: object) -> bool:
+    """Whether a loaded value has the default's type: str, bool, list of str or dict of str to int."""
+    if isinstance(default, list):
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+    if isinstance(default, dict):
+        return isinstance(value, dict) and all(
+            isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in value.values()
+        )
+    return type(value) is type(default)

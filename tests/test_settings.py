@@ -45,6 +45,18 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(Settings.load(self.path).custom_engines, ["E:/UE_5.3", "F:/MyEngine"])
 
 
+class TableSettingsTests(unittest.TestCase):
+    def test_round_trips_and_rejects_mistyped_table_values(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "s.json"
+            Settings(sort_column="seller", sort_descending=True, column_widths={"type": 90},
+                     hidden_columns=["category"]).save(path)
+            self.assertEqual(Settings.load(path), Settings(
+                sort_column="seller", sort_descending=True, column_widths={"type": 90}, hidden_columns=["category"]))
+            path.write_text('{"sort_descending": "yes", "column_widths": {"type": true}, "hidden_columns": [1]}')
+            self.assertEqual(Settings.load(path), Settings())
+
+
 class ConfigDirTests(unittest.TestCase):
     def test_uses_appdata_on_windows(self):
         with mock.patch.object(settings_module.sys, "platform", "win32"):

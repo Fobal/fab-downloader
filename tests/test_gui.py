@@ -1165,3 +1165,91 @@ class PlatformTests(unittest.TestCase):
                 gui._open_folder(folder)
 
             self.assertEqual(popen.call_args.args[0], [command, str(folder)])
+
+
+class TableTests(AppTestCase):
+    def _shown_app(self):
+        self.root.deiconify()
+        app = self._signed_in_app()
+        self.root.update()
+        return app
+
+    def test_sort_is_remembered_between_launches(self):
+        app = self._signed_in_app()
+        app._sort_by("seller")
+        app._sort_by("seller")
+
+        saved = Settings.load(self.settings_path)
+        self.assertEqual((saved.sort_column, saved.sort_descending), ("seller", True))
+
+    def test_saved_sort_is_applied_at_launch(self):
+        Settings(sort_column="seller", sort_descending=True).save(self.settings_path)
+        app = self._signed_in_app()
+
+        self.assertEqual(app.tree.heading("seller", "text"), "Seller ▼")
+        self.assertEqual(self._titles(app), ["Flow Graph", "Logic Driver"])
+
+    def test_dragged_width_is_remembered_and_restored(self):
+        app = self._shown_app()
+        app.tree.column("seller", width=150)
+        app.dragging_separator = True
+        app._tree_released(None)
+        scale = app._scale()
+
+        self.assertEqual(Settings.load(self.settings_path).column_widths["seller"], round(150 / scale))
+        app.tree.column("seller", width=50)
+        app._fit_columns()
+        self.assertAlmostEqual(int(app.tree.column("seller", "width")), 150, delta=1)
+
+    def test_double_clicking_a_separator_fits_the_column(self):
+        app = self._shown_app()
+        app.tree.column("seller", width=400)
+        edge = sum(int(app.tree.column(c, "width")) for c in ("title", "seller"))
+        event = mock.Mock(x=edge, y=5)
+        with mock.patch.object(app.tree, "identify_region", return_value="separator"):
+            self.assertEqual(app._tree_double_clicked(event), "break")
+
+        self.assertEqual(int(app.tree.column("seller", "width")), app._content_width("seller"))
+        self.assertLess(int(app.tree.column("seller", "width")), 400)
+        self.assertIn("seller", Settings.load(self.settings_path).column_widths)
+
+    def test_hidden_columns_stay_hidden_but_title_cannot_be_hidden(self):
+        app = self._signed_in_app()
+        app._toggle_column("category")
+
+        self.assertNotIn("category", app.tree["displaycolumns"])
+        self.assertEqual(Settings.load(self.settings_path).hidden_columns, ["category"])
+        app.settings.hidden_columns.append("title")
+        app._set_columns()
+        self.assertIn("title", app.tree["displaycolumns"])
+        app._toggle_column("category")
+        self.assertIn("category", app.tree["displaycolumns"])
+
+    def test_reset_forgets_widths(self):
+        app = self._shown_app()
+        app.settings.column_widths["seller"] = 333
+        app._reset_widths()
+
+        self.assertEqual(Settings.load(self.settings_path).column_widths, {})
+
+    def test_tooltip_shows_only_cut_off_text(self):
+        app = self._shown_app()
+        row = app.tree.get_children()[0]
+        x = int(app.tree.column("title", "width")) + 5  # Inside Seller.
+        with mock.patch.object(app.tree, "identify_row", return_value=row), \
+                mock.patch.object(app.tree, "identify_column", return_value="#2"):
+            self.assertEqual(app._cell_tip_text(x, 5), "")
+            app.tree.column("seller", width=20)
+            self.assertEqual(app._cell_tip_text(x, 5), "Zeta Tools")
+
+    def test_greyed_out_action_says_why(self):
+        app = self._signed_in_app()
+        self.assertEqual(app._action_blocker(), "Select an item in the list.")
+        self._select(app, "Flow Graph")
+        self.assertEqual(app._action_blocker(), "")
+        app.folder_var.set("")
+        self.assertEqual(app._action_blocker(), "Choose a folder to save to.")
+
+    def test_greyed_out_action_asks_to_sign_in(self):
+        app = self._app(FakeHttp(), MemoryStore())
+        self.assertEqual(app._action_blocker(), "Sign in first.")
