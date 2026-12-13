@@ -15,12 +15,11 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from .auth import AuthError, Session
-from .download import DownloadError, check_stop, download_build
+from .download import STAGING_SUFFIX, DownloadError, check_stop, download_build
 from .fab import DownloadSource, FabError, LibraryItem, ProjectVersion, list_library, request_build
 from .install import (
     ContentResult,
     InstallError,
-    InstallRecord,
     InstallResult,
     PluginTarget,
     add_content,
@@ -30,6 +29,7 @@ from .install import (
 from .manifest import FormatError, Manifest, parse_manifest
 from .net import REQUEST_ERRORS, HttpClient
 from .project import Engine, Project, ProjectError
+from .records import BuildRecord, write_records
 
 # Failures shown to the user as a plain message; anything else is a bug.
 EXPECTED_ERRORS = (AuthError, FabError, FormatError, DownloadError, InstallError, ProjectError, *REQUEST_ERRORS)
@@ -37,7 +37,7 @@ EXPECTED_ERRORS = (AuthError, FabError, FormatError, DownloadError, InstallError
 
 @dataclass(frozen=True)
 class UpdateStatus:
-    record: InstallRecord
+    record: BuildRecord
     latest_artifact_id: str | None  # None when the library no longer offers the item for that engine.
     latest_build_version: str | None
 
@@ -64,7 +64,20 @@ def unreal_library(http: HttpClient, session: Session) -> list[LibraryItem]:
 
 
 def output_folder(parent: Path, item: LibraryItem, engine_version: str) -> Path:
-    return parent / safe_folder_name(f"{item.title} {engine_version}")
+    return parent / output_folder_name(item, engine_version)
+
+
+def output_folder_name(item: LibraryItem, engine_version: str) -> str:
+    return safe_folder_name(f"{item.title} {engine_version}")
+
+
+def unfinished_downloads(parent: Path) -> set[str]:
+    """The names of the output folders in parent whose download stopped before it finished."""
+    try:
+        names = [path.name for path in parent.iterdir()]
+    except OSError:
+        return set()
+    return {name.removesuffix(STAGING_SUFFIX) for name in names if name.endswith(STAGING_SUFFIX)}
 
 
 def safe_folder_name(text: str) -> str:
@@ -76,6 +89,7 @@ def download_item(
     session: Session,
     item: LibraryItem,
     version: ProjectVersion,
+    engine_version: str,
     out_dir: Path,
     *,
     platform: str = "Windows",
@@ -83,8 +97,12 @@ def download_item(
     report: Callable[[int, int], None] | None = None,
     stop: threading.Event | None = None,
 ) -> list[Path]:
-    """Download one engine version of an item into out_dir, which must not exist yet."""
-    paths, _ = _download(http, session, item, version, out_dir, platform, on_manifest, report, stop)
+    """Download one engine version of an item into out_dir, which must not exist yet, and record it there."""
+    paths, build_version = _download(http, session, item, version, out_dir, platform, on_manifest, report, stop)
+    try:
+        write_records(out_dir, [_record(item, version, engine_version, build_version, platform)])
+    except OSError:
+        pass  # The record only lets the window show the download; the files are in place either way.
     return paths
 
 
@@ -110,7 +128,7 @@ def add_to_project(
         check_stop(stop)  # The last point to cancel. Installing only moves files, so it is not interrupted.
         if any(plugin_folders(work_dir)):
             return install_plugin(work_dir, target, record)
-        return add_content(work_dir, project)
+        return add_content(work_dir, project, record)
 
 
 def install_to_engine(
@@ -174,9 +192,15 @@ def _download_for_install(
     on_manifest: Callable[[Manifest], None] | None,
     report: Callable[[int, int], None] | None,
     stop: threading.Event | None,
-) -> InstallRecord:
+) -> BuildRecord:
     _, build_version = _download(http, session, item, version, work_dir, platform, on_manifest, report, stop)
-    return InstallRecord(
+    return _record(item, version, engine_version, build_version, platform)
+
+
+def _record(
+    item: LibraryItem, version: ProjectVersion, engine_version: str, build_version: str, platform: str
+) -> BuildRecord:
+    return BuildRecord(
         asset_id=item.asset_id,
         namespace=item.namespace,
         artifact_id=version.artifact_id,
@@ -208,12 +232,12 @@ def _work_dir(target: PluginTarget, version: ProjectVersion, platform: str) -> I
 
 
 def check_updates(
-    http: HttpClient, session: Session, records: list[InstallRecord], items: list[LibraryItem]
+    http: HttpClient, session: Session, records: list[BuildRecord], items: list[LibraryItem]
 ) -> list[UpdateStatus]:
-    """Ask Fab for the current build of each installed plugin. One request per plugin."""
+    """Ask Fab for the current build of each recorded build. One request per distinct record."""
     by_id = {item.asset_id: item for item in items}
     statuses = []
-    for record in records:
+    for record in dict.fromkeys(records):  # An asset pack is recorded in each of its folders.
         item = by_id.get(record.asset_id)
         version = item.version_for(record.engine_version) if item else None
         if item is None or version is None:

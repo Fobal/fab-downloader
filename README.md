@@ -58,8 +58,12 @@ The list remembers its sort order and column widths. Double-click a heading's se
 that column, right-click a heading to hide or show columns, and rest the pointer on cut-off text
 to read all of it, or on a greyed-out button to see what it is waiting for.
 
-For a project or engine, the **Installed** column lists the plugins Fab Downloader put there.
-**Check for updates** looks for newer builds; install an item again to update it.
+The **Downloaded** column (**Installed** for a project or engine) lists the engine versions of
+each item that Fab Downloader saved there: the builds in the download folder, or the plugins
+and asset packs in the project or engine. A download that stopped before it finished shows as
+*unfinished*. **Check for updates** looks for newer builds; save an item again to update it.
+Downloads and asset packs saved by version 1.3.2 or earlier are not listed, as they have no
+record; plugins are.
 
 The window and the command line share one session. On Windows it is saved in
 `%APPDATA%\fab-downloader\session.bin` and encrypted for your Windows user with DPAPI. On macOS

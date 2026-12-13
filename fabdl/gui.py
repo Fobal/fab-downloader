@@ -27,10 +27,11 @@ from .auth import Session, SessionStore
 from .download import DownloadCancelled
 from .fab import LibraryItem, engine_sort_key, find_items
 from .jobs import CANCELLED, DONE, FAILED, Job, JobQueue
-from .install import ContentResult, InstalledPlugin, InstallResult, PluginTarget, installed_plugins
+from .install import ContentResult, InstallResult, PluginTarget, installed_plugins, project_builds
 from .manifest import Manifest
 from .net import HttpClient
 from .project import Engine, Project, ProjectError, engine_from_folder, find_engines, load_project
+from .records import BuildRecord, PlacedBuild, records_in_subfolders
 from .settings import SETTINGS_PATH, Settings
 from .workflow import EXPECTED_ERRORS, UpdateStatus
 
@@ -47,14 +48,15 @@ _ACTION_LABELS = {FOLDER: "Download", PROJECT: "Add to project", ENGINE: "Instal
 _PROJECT_HINT = "Choose your .uproject with the ... button next to Project."
 _ENGINE_HINT = "No Unreal Engine installs were found. Choose an engine folder with the ... button."
 _POLL_MS = 50
-_ALL_COLUMNS = ("title", "seller", "category", "type", "engines", "installed", "status")
-_FOLDER_COLUMNS = ("title", "seller", "category", "type", "engines")
+_LIBRARY_COLUMNS = ("title", "seller", "category", "type", "engines", "present")
+_ALL_COLUMNS = (*_LIBRARY_COLUMNS, "status")  # Status joins once something has been queued.
 _HEADINGS = {
     "title": "Title", "seller": "Seller", "category": "Category", "type": "Type", "engines": "Engines",
-    "installed": "Installed", "status": "Status",
+    "status": "Status",
 }
+_PRESENT_HEADINGS = {FOLDER: "Downloaded", PROJECT: "Installed", ENGINE: "Installed"}  # By destination.
 _COLUMN_LIMITS = {  # Fitted widths stay in these bounds, in pixels at 96 dpi.
-    "title": (200, 520), "seller": (80, 220), "category": (80, 200), "type": (70, 180), "engines": (70, 140), "installed": (90, 260), "status": (90, 200),
+    "title": (200, 520), "seller": (80, 220), "category": (80, 200), "type": (70, 180), "engines": (70, 140), "present": (90, 260), "status": (90, 200),
 }
 _SORT_ARROWS = (" \u25b2", " \u25bc")  # Ascending, descending.
 _CELL_PADDING = 24  # Pixels at 96 dpi around a cell's text.
@@ -133,8 +135,10 @@ class App:
         self.sort_reverse = self.settings.sort_descending
         self.dragged_column: str | None = None  # The column whose separator is being dragged.
         self.rows: dict[str, LibraryItem] = {}
-        self.installed: dict[str, InstalledPlugin] = {}  # By Fab asset id.
-        self.updates: dict[str, UpdateStatus] = {}  # By Fab asset id.
+        self.present: dict[str, list[PlacedBuild]] = {}  # The builds saved at the destination, by Fab asset id.
+        self.unfinished: set[str] = set()  # Output folders in the download folder whose download stopped.
+        self.scanned_folder = ""  # The download folder that present and unfinished describe.
+        self.updates: dict[BuildRecord, UpdateStatus] = {}
         self.engine_selection: frozenset[str] | None = None  # Asset ids of the items the engine box was filled for.
         self.result_folder: Path | None = None
         self.jobs = JobQueue()
@@ -171,15 +175,6 @@ class App:
         index = self.engine_choice.current()
         return self.engines[index] if 0 <= index < len(self.engines) else None
 
-    def plugin_target(self) -> PluginTarget | None:
-        """Where plugins are installed for the current destination, if one is chosen."""
-        if self.destination == PROJECT and self.project:
-            return PluginTarget.for_project(self.project)
-        engine = self.selected_engine()
-        if self.destination == ENGINE and engine:
-            return PluginTarget.for_engine(engine)
-        return None
-
     # Layout
 
     def _build(self) -> None:
@@ -188,7 +183,7 @@ class App:
         set_window_icon(root)
         scale = ui_scale(root)
         root.minsize(round(760 * scale), round(640 * scale))
-        # A set size keeps the window still when the Installed column or the sign-in steps appear;
+        # A set size keeps the window still when the Status column or the sign-in steps appear;
         # otherwise Tk resizes it to fit whatever its widgets ask for.
         root.geometry(f"{round(900 * scale)}x{round(720 * scale)}")
         root.columnconfigure(0, weight=1)
@@ -303,6 +298,9 @@ class App:
         self.folder_var = tk.StringVar(value=self.settings.download_folder or str(_downloads_folder()))
         self.folder_var.trace_add("write", lambda *_: self._update_controls())
         self.folder_entry = ttk.Entry(actions, textvariable=self.folder_var)
+        # Scanned once the typing is done, not on every keystroke.
+        self.folder_entry.bind("<FocusOut>", lambda _: self._folder_typed())
+        self.folder_entry.bind("<Return>", lambda _: self._folder_typed())
         self.folder_entry.grid(row=1, column=2, sticky="ew", pady=(12, 0))
         self.folder_button = ttk.Button(actions, text="...", width=3, style="Browse.TButton", command=self._browse_folder)
         self.folder_button.grid(row=1, column=3, padx=(8, 0), pady=(12, 0))
@@ -563,15 +561,16 @@ class App:
             self.status_var.set(self._library_status())
 
     def _apply_destination(self) -> None:
-        """Match the columns, button caption and installed plugins to the destination."""
+        """Match the columns, button caption and saved builds to the destination."""
         self._set_columns()
+        self._show_sort_arrow()  # The Downloaded or Installed heading follows the destination.
         self.action_button.configure(text=_ACTION_LABELS[self.destination])
         self.updates = {}
         self.engine_selection = None  # The default engine version depends on the destination.
-        self._scan_installed()
+        self._scan_present()
 
     def _set_columns(self) -> None:
-        """Installed for a project or engine, and Status once something has been queued."""
+        """The library columns the user has not hidden, and Status once something has been queued."""
         columns = self._available_columns()
         columns = tuple(c for c in columns if c == "title" or c not in self.settings.hidden_columns)
         if tuple(self.tree["displaycolumns"]) == columns:
@@ -580,9 +579,8 @@ class App:
         self._fit_columns()
 
     def _available_columns(self) -> tuple[str, ...]:
-        """The columns that fit the destination and queue, hidden ones included."""
-        columns = _FOLDER_COLUMNS if self.destination == FOLDER else (*_FOLDER_COLUMNS, "installed")
-        return (*columns, "status") if self.jobs.has_jobs else columns
+        """The columns that fit the queue, hidden ones included."""
+        return _ALL_COLUMNS if self.jobs.has_jobs else _LIBRARY_COLUMNS
 
     def _scale(self) -> float:
         return self.root.winfo_fpixels("1i") / 96
@@ -596,7 +594,7 @@ class App:
         index = _ALL_COLUMNS.index(column)
         # Every item counts, not only the rows a search shows, so the widths hold while searching.
         texts = [self._row_values(item)[index] for item in self.items]
-        heading = heading_font.measure(_HEADINGS[column] + _SORT_ARROWS[0])
+        heading = heading_font.measure(self._heading(column) + _SORT_ARROWS[0])
         text = max((cell_font.measure(t) for t in texts), default=0)
         low, high = (round(limit * scale) for limit in _COLUMN_LIMITS[column])
         return max(low, min(high, max(heading, text) + round(_CELL_PADDING * scale)))
@@ -692,7 +690,7 @@ class App:
                 continue  # Always shown: it is how a row is told apart.
             shown = self.column_shown[column]
             shown.set(column not in self.settings.hidden_columns)
-            menu.add_checkbutton(label=_HEADINGS[column], variable=shown, command=partial(self._toggle_column, column))
+            menu.add_checkbutton(label=self._heading(column), variable=shown, command=partial(self._toggle_column, column))
         menu.add_separator()
         menu.add_command(label="Reset column widths", command=self._reset_widths)
         try:
@@ -755,7 +753,10 @@ class App:
     def _show_sort_arrow(self) -> None:
         for column in _ALL_COLUMNS:
             arrow = _SORT_ARROWS[self.sort_reverse] if column == self.sort_column else ""
-            self.tree.heading(column, text=_HEADINGS[column] + arrow)
+            self.tree.heading(column, text=self._heading(column) + arrow)
+
+    def _heading(self, column: str) -> str:
+        return _PRESENT_HEADINGS[self.destination] if column == "present" else _HEADINGS[column]
 
     def _select_destination(self, destination: str) -> None:
         if not self.busy and self.destination != destination:
@@ -809,6 +810,11 @@ class App:
             self.folder_var.set(str(Path(chosen)))
             self.settings.download_folder = self.folder_var.get()
             self._save_settings()
+            self._scan_present()
+
+    def _folder_typed(self) -> None:
+        if self.destination == FOLDER and self.folder_var.get().strip() != self.scanned_folder:
+            self._scan_present()
 
     def _open_saved_project(self) -> None:
         if not self.settings.project:
@@ -846,10 +852,21 @@ class App:
         self.engine_label.configure(text=f"Engine: {project.engine.describe()}")
         self.engine_label.grid()
 
-    def _scan_installed(self) -> None:
-        target = self.plugin_target()
-        plugins = installed_plugins(target.plugins_dir) if target else []
-        self.installed = {plugin.record.asset_id: plugin for plugin in plugins}
+    def _scan_present(self) -> None:
+        """Find the builds this tool saved at the destination, and the downloads that stopped there."""
+        builds: list[PlacedBuild] = []
+        self.unfinished, self.scanned_folder = set(), ""
+        if self.destination == FOLDER and self.folder_var.get().strip():
+            self.scanned_folder = self.folder_var.get().strip()
+            builds = records_in_subfolders(Path(self.scanned_folder))
+            self.unfinished = workflow.unfinished_downloads(Path(self.scanned_folder))
+        elif self.destination == PROJECT and self.project:
+            builds = project_builds(self.project)
+        elif self.destination == ENGINE and (engine := self.selected_engine()):
+            builds = installed_plugins(PluginTarget.for_engine(engine).plugins_dir)
+        self.present = {}
+        for build in builds:
+            self.present.setdefault(build.record.asset_id, []).append(build)
         self._show_items()
 
     # Library
@@ -909,16 +926,22 @@ class App:
         job = self.jobs.latest(item.asset_id)
         return (
             item.title, item.seller, ", ".join(item.categories), _type_text(item), _engines_text(item),
-            self._installed_text(item), _job_text(job) if job else "",
+            self._present_text(item), _job_text(job) if job else "",
         )
 
-    def _installed_text(self, item: LibraryItem) -> str:
-        plugin = self.installed.get(item.asset_id)
-        if plugin is None:
-            return ""
-        status = self.updates.get(item.asset_id)
-        version = plugin.record.engine_version
-        return f"{version} - {status.describe()}" if status else version
+    def _present_text(self, item: LibraryItem) -> str:
+        """The engine versions of the item saved at the destination, with their update status once checked."""
+        records = {build.record.engine_version: build.record for build in self.present.get(item.asset_id, [])}
+        parts = []
+        for engine in sorted(records, key=engine_sort_key):
+            status = self.updates.get(records[engine])
+            parts.append(f"{engine} - {status.describe()}" if status else engine)
+        if self.destination == FOLDER:
+            parts += [
+                f"{engine} (unfinished)" for engine in item.engine_versions
+                if engine not in records and workflow.output_folder_name(item, engine) in self.unfinished
+            ]
+        return ", ".join(parts)
 
     def selected_items(self) -> list[LibraryItem]:
         return [self.rows[row] for row in self.tree.selection() if row in self.rows]
@@ -1050,7 +1073,7 @@ class App:
             return None, f"{out_dir} already exists. Delete it or choose another folder."
 
         def work(session: Session, callbacks: dict[str, Any]) -> list[Path]:
-            return workflow.download_item(self.http, session, item, version, out_dir, **callbacks)
+            return workflow.download_item(self.http, session, item, version, engine, out_dir, **callbacks)
 
         key = (FOLDER, os.path.normcase(os.path.normpath(out_dir)))
         return Job(item.asset_id, item.title, engine, key, Path(folder), work, partial(self._download_finished, out_dir)), ""
@@ -1119,7 +1142,8 @@ class App:
     def _job_ended(self, job: Job) -> None:
         self.stop_event = None
         self.cancel_button.grid_remove()
-        self._show_job(job)
+        # Redraws every row, this job's included: it may have saved a build or left an unfinished one.
+        self._scan_present()
         if self.jobs.waiting:
             self._start_next()
             return
@@ -1196,30 +1220,29 @@ class App:
         else:
             folder = result.plugin.folder
             record = result.plugin.record
-            self.updates[record.asset_id] = UpdateStatus(record, record.artifact_id, record.build_version)
+            self.updates[record] = UpdateStatus(record, record.artifact_id, record.build_version)
         lines = workflow.result_lines(result)
         self._show_result(folder, lines)
-        self._scan_installed()
         return lines[1:]  # The first line only says where it went.
 
     def _check_updates(self) -> None:
-        records = [plugin.record for plugin in self.installed.values()]
+        records = list(dict.fromkeys(build.record for builds in self.present.values() for build in builds))
         items = list(self.items)
         if self.busy or not records:
             return
         self._run(
-            f"Checking {len(records)} installed plugins for updates...",
+            f"Checking {len(records)} saved builds for updates...",
             lambda: workflow.check_updates(self.http, self._fresh_session(), records, items),
             self._updates_checked,
         )
 
     def _updates_checked(self, statuses: list[UpdateStatus]) -> None:
-        self.updates = {status.record.asset_id: status for status in statuses}
+        self.updates = {status.record: status for status in statuses}
         count = sum(status.update_available for status in statuses)
         if count == 0:
-            self.status_var.set("Every installed plugin is up to date.")
+            self.status_var.set("Every saved build is up to date.")
         else:
-            self.status_var.set(f"{count} update{'s' if count > 1 else ''} available. Select the plugin and install it again.")
+            self.status_var.set(f"{count} update{'s' if count > 1 else ''} available. Select the item and save it again.")
         self._show_items()
 
     def _prepare_progress(self) -> threading.Event:
@@ -1296,8 +1319,8 @@ class App:
         _enable(self.sign_in_button, idle)
         _enable(self.sign_out_button, idle)
         _enable(self.refresh_button, idle and signed_in)
-        # Only plugins this tool installed can be checked, so the button waits until there is one.
-        if self.installed:
+        # Only builds this tool saved can be checked, so the button waits until there is one.
+        if self.present:
             self.updates_button.grid()
         else:
             self.updates_button.grid_remove()

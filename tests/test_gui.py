@@ -11,16 +11,16 @@ from fabdl import gui
 from fabdl.download import DownloadCancelled
 from fabdl.fab import LibraryItem, ProjectVersion
 from fabdl.gui import ENGINE, FOLDER, PROJECT, App, default_engine, fallback_engine
-from fabdl.install import RECORD_FILE, ContentResult, InstalledPlugin, InstallRecord, InstallResult, PluginTarget
+from fabdl.install import ContentResult, InstallResult, PluginTarget
 from fabdl.manifest import Manifest
 from fabdl.project import read_engine
+from fabdl.records import BuildRecord, PlacedBuild, write_records
 from fabdl.settings import Settings
 from fabdl.workflow import UpdateStatus
 
 from .fakes import FakeHttp, MemoryStore, make_plugin, make_project, token_response
 
-ALL_COLUMNS = ("title", "seller", "category", "type", "engines", "installed")
-FOLDER_COLUMNS = ("title", "seller", "category", "type", "engines")
+LIBRARY_COLUMNS = ("title", "seller", "category", "type", "engines", "present")
 
 
 def _library_page():
@@ -43,7 +43,7 @@ def _library_page():
 
 
 def _record(asset_id="a1", engine="UE_5.3", build="1.0"):
-    return InstallRecord(asset_id, "ns", f"{asset_id}-{engine}", "Flow Graph", engine, build, "Windows", "")
+    return BuildRecord(asset_id, "ns", f"{asset_id}-{engine}", "Flow Graph", engine, build, "Windows", "")
 
 
 class DefaultEngineTests(unittest.TestCase):
@@ -81,6 +81,8 @@ class AppTestCase(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
         self.settings_path = self.temp / "settings.json"
+        # The default download folder is scanned for saved builds; keep that away from the real one.
+        self._patch(gui, "_downloads_folder", return_value=self.temp / "Downloads")
 
     def _patch(self, target, name, **kwargs):
         patcher = mock.patch.object(target, name, **kwargs)
@@ -103,7 +105,7 @@ class AppTestCase(unittest.TestCase):
         uproject = make_project(self.temp / "engine")
         for record in installed:
             folder = make_plugin(uproject.parent / "Plugins" / record.asset_id, record.asset_id)
-            (folder / RECORD_FILE).write_text(record.to_json())
+            write_records(folder, [record])
         Settings(destination=PROJECT, project=str(uproject), engine_version=engine_version).save(self.settings_path)
         return self._signed_in_app()
 
@@ -146,7 +148,7 @@ class LibraryTests(AppTestCase):
         self.assertEqual(app.status_var.get(), "2 items with Unreal Engine builds.")
         self.assertEqual(app.destination_var.get(), FOLDER)
         self.assertEqual(app.action_button["text"], "Download")
-        self.assertEqual(tuple(app.tree["displaycolumns"]), FOLDER_COLUMNS)
+        self.assertEqual(tuple(app.tree["displaycolumns"]), LIBRARY_COLUMNS)
         self.assertFalse(self._shown(app.updates_button))
         self.assertFalse(self._enabled(app.action_button), "no item selected")
         self.assertFalse(self._enabled(app.project_button))
@@ -207,7 +209,7 @@ class LibraryTests(AppTestCase):
         self.root.update()
 
         columns = tuple(app.tree["displaycolumns"])
-        self.assertEqual([bool(int(app.tree.column(c, "stretch"))) for c in columns], [False, False, False, False, True])
+        self.assertEqual([bool(int(app.tree.column(c, "stretch"))) for c in columns], [False, False, False, False, False, True])
         self.assertGreater(app.tree.column("title", "width"), app.tree.column("type", "width"), "Title gets the room")
 
     def test_searching_does_not_fit_the_columns_again(self):
@@ -355,7 +357,7 @@ class DestinationTests(AppTestCase):
         self.assertIn("UE_5.3", app.engine_label["text"])
         self.assertIn("source build", app.engine_label["text"])
         self.assertEqual(app.action_button["text"], "Add to project")
-        self.assertEqual(tuple(app.tree["displaycolumns"]), ALL_COLUMNS)
+        self.assertEqual(tuple(app.tree["displaycolumns"]), LIBRARY_COLUMNS)
         self.assertEqual(self._rows(app)[0], ("Flow Graph", "Zeta Tools", "Tools", "Code plugin", "5.2\u20135.3", "UE_5.3", ""))
         self.assertTrue(self._shown(app.updates_button))
         self.assertTrue(self._enabled(app.updates_button))
@@ -364,7 +366,7 @@ class DestinationTests(AppTestCase):
     def test_hides_the_update_check_until_a_plugin_is_installed(self):
         app = self._project_app()
 
-        self.assertEqual(tuple(app.tree["displaycolumns"]), ALL_COLUMNS)
+        self.assertEqual(tuple(app.tree["displaycolumns"]), LIBRARY_COLUMNS)
         self.assertFalse(self._shown(app.updates_button))
 
     def test_switching_to_folder_hides_the_project_parts(self):
@@ -375,14 +377,15 @@ class DestinationTests(AppTestCase):
         self._switch(app, FOLDER)
 
         self.assertEqual(app.action_button["text"], "Download")
-        self.assertEqual(tuple(app.tree["displaycolumns"]), FOLDER_COLUMNS)
-        self.assertFalse(self._shown(app.updates_button))
+        self.assertEqual(tuple(app.tree["displaycolumns"]), LIBRARY_COLUMNS)
+        self.assertEqual(app.tree.heading("present", "text"), "Downloaded")
+        self.assertFalse(self._shown(app.updates_button), "nothing is saved in the download folder")
         self.assertTrue(self._enabled(app.folder_entry))
         self.assertFalse(self._enabled(app.project_button))
         self.assertEqual(app.engine_var.get(), "UE_5.2", "the engine remembered for folder downloads")
         self.assertEqual(Settings.load(self.settings_path).destination, FOLDER)
 
-    def test_showing_the_installed_column_keeps_the_window_size(self):
+    def test_switching_to_a_project_keeps_the_window_size(self):
         self.root.deiconify()  # Tk only resizes a window to fit its widgets while it is shown.
         app = self._signed_in_app()
         size = self.root.geometry().split("+")[0]
@@ -391,8 +394,8 @@ class DestinationTests(AppTestCase):
         self.root.update()
 
         self.assertEqual(self.root.geometry().split("+")[0], size)
-        widths = sum(app.tree.column(column, "width") for column in ALL_COLUMNS)
-        self.assertLessEqual(widths, app.tree.winfo_width(), "the Installed column fits in the list")
+        widths = sum(app.tree.column(column, "width") for column in LIBRARY_COLUMNS)
+        self.assertLessEqual(widths, app.tree.winfo_width(), "the columns fit in the list")
 
     def test_project_without_a_project_asks_for_one(self):
         app = self._signed_in_app()
@@ -471,9 +474,9 @@ class InstallTests(AppTestCase):
             report(1, 2)
             record = _record(build="2.0")
             folder = make_plugin(project.plugins_dir / "FlowGraph", "FlowGraph", binaries=False)
-            (folder / RECORD_FILE).write_text(record.to_json())
+            write_records(folder, [record])
             target = PluginTarget.for_project(project)
-            return InstallResult(target, InstalledPlugin(folder, record), project.root / "Saved" / "old", True, False)
+            return InstallResult(target, PlacedBuild(folder, record), project.root / "Saved" / "old", True, False)
 
         with mock.patch.object(gui.workflow, "add_to_project", side_effect=fake_install):
             app._start_action()
@@ -517,7 +520,7 @@ class InstallTests(AppTestCase):
 
         self.assertEqual([r.asset_id for r in check.call_args.args[2]], ["a1"])
         self.assertEqual(self._rows(app)[0][5], "UE_5.3 - update available")
-        self.assertEqual(app.status_var.get(), "1 update available. Select the plugin and install it again.")
+        self.assertEqual(app.status_var.get(), "1 update available. Select the item and save it again.")
 
 
 class DownloadTests(AppTestCase):
@@ -527,9 +530,11 @@ class DownloadTests(AppTestCase):
         self._select(app, "Flow Graph")
         out_dir = self.temp / "Flow Graph UE_5.3"
 
-        def fake_download(http, session, item, version, target, *, on_manifest, report, stop):
-            self.assertEqual(target, out_dir)
+        def fake_download(http, session, item, version, engine, target, *, on_manifest, report, stop):
+            self.assertEqual((target, engine), (out_dir, "UE_5.3"))
             report(3, 4)
+            target.mkdir()
+            write_records(target, [_record()])
             return [target / "FlowGraph" / "FlowGraph.uplugin", target / "FlowGraph" / "Source" / "A.cpp"]
 
         with mock.patch.object(gui.workflow, "download_item", side_effect=fake_download):
@@ -540,6 +545,32 @@ class DownloadTests(AppTestCase):
         self.assertEqual(app.result_folder, out_dir / "FlowGraph")
         self.assertEqual(app.progress["value"], 1)
         self.assertEqual(Settings.load(self.settings_path).download_folder, str(self.temp))
+        self.assertEqual(self._rows(app)[0][5], "UE_5.3", "the list shows the new download")
+
+    def test_shows_what_the_download_folder_holds(self):
+        saved = self.temp / "Flow Graph UE_5.2"
+        saved.mkdir()
+        write_records(saved, [_record(engine="UE_5.2")])
+        (self.temp / "Flow Graph UE_5.3.fabdl-partial").mkdir()
+        Settings(download_folder=str(self.temp)).save(self.settings_path)
+
+        app = self._signed_in_app()
+
+        self.assertEqual(app.tree.heading("present", "text"), "Downloaded")
+        self.assertEqual([values[5] for values in self._rows(app)], ["UE_5.2, UE_5.3 (unfinished)", ""])
+        self.assertTrue(self._shown(app.updates_button))
+
+    def test_a_typed_folder_is_scanned_once_the_typing_is_done(self):
+        app = self._signed_in_app()
+        saved = self.temp / "Flow Graph UE_5.3"
+        saved.mkdir()
+        write_records(saved, [_record()])
+
+        app.folder_var.set(str(self.temp))
+        self.assertEqual(self._rows(app)[0][5], "", "not scanned on every keystroke")
+        app._folder_typed()
+
+        self.assertEqual(self._rows(app)[0][5], "UE_5.3")
 
     def test_refuses_an_existing_output_folder(self):
         app = self._signed_in_app()
@@ -576,7 +607,7 @@ class DownloadTests(AppTestCase):
         self._select(app, "Flow Graph")
         self.assertFalse(self._shown(app.cancel_button))
 
-        def fake_download(http, session, item, version, target, *, on_manifest, report, stop):
+        def fake_download(http, session, item, version, engine, target, *, on_manifest, report, stop):
             self.assertTrue(self._shown(app.cancel_button))
             self.assertFalse(self._shown(app.open_button))
             app.cancel_button.invoke()
@@ -631,7 +662,7 @@ class QueueTests(AppTestCase):
         self.addCleanup(patcher.stop)
         return app
 
-    def _fake_download(self, http, session, item, version, target, *, on_manifest, report, stop):
+    def _fake_download(self, http, session, item, version, engine, target, *, on_manifest, report, stop):
         self.calls.append(item.title)
         report(1, 4)
         if item.title in self.outcomes:
@@ -763,7 +794,7 @@ class MultiSelectTests(AppTestCase):
         )
         calls = []
 
-        def fake_download(http, session, item, version, target, *, on_manifest, report, stop):
+        def fake_download(http, session, item, version, engine, target, *, on_manifest, report, stop):
             calls.append((item.title, version.artifact_id, target))
             return [target / "Content" / "A.uasset"]
 
@@ -893,7 +924,7 @@ class EngineDestinationTests(AppTestCase):
         record = _record()
         marketplace = engines[1].root / "Engine" / "Plugins" / "Marketplace"
         folder = make_plugin(marketplace / "FlowGraph", "FlowGraph")
-        (folder / RECORD_FILE).write_text(record.to_json())
+        write_records(folder, [record])
         app = self._signed_in_app(engines)
         self._switch(app, ENGINE)
         self.assertEqual(app.action_button["text"], "Install to engine")
@@ -910,7 +941,7 @@ class EngineDestinationTests(AppTestCase):
         def fake_install(http, session, item, version, engine, *, on_manifest, report, stop):
             self.assertEqual(engine, engines[1])
             target = PluginTarget.for_engine(engine)
-            return InstallResult(target, InstalledPlugin(folder, record), None, True, False)
+            return InstallResult(target, PlacedBuild(folder, record), None, True, False)
 
         with mock.patch.object(gui.workflow, "install_to_engine", side_effect=fake_install):
             app._start_action()

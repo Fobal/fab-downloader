@@ -52,7 +52,7 @@
   it; in an engine, unless it sets `EnabledByDefault` to true. It never edits the `.uproject`;
   enable the plugin in **Edit > Plugins**.
 - **Record:** `.fabdl.json` in the plugin folder stores the Fab item, engine version and build.
-  Update checks compare it with Fab's current build, one request per installed plugin.
+  See [Records](#records).
 
 ## Asset packs
 
@@ -61,8 +61,26 @@
 - **Replacing:** files the project already has are moved to `Saved\ContentBackups\<date>`
   first. If a file cannot be moved, usually because the Unreal Editor has it open on Windows,
   every change is undone.
+- **Record:** each top-level folder the pack adds to `Content` gets a `.fabdl.json`. Packs that
+  share a folder each have an entry in it. The editor lists only assets, so it does not show
+  the file.
 - **Not supported:** asset packs cannot be installed into an engine, and complete sample
   projects should be downloaded instead.
+
+## Records
+
+- **What:** every build Fab Downloader saves gets a `.fabdl.json` with the Fab item, artifact,
+  engine version, build version and platform: in the downloaded build's folder, in an
+  installed plugin's folder, and in the top-level `Content` folders of an asset pack. It holds
+  a list of entries; files written by version 1.3.2 or earlier hold a single one.
+- **Why there:** the records move with the files and are gone when the files are deleted, so
+  nothing has to be kept in sync.
+- **The list:** the **Downloaded** or **Installed** column reads the records at the current
+  destination: the folders directly inside the download folder, the plugins of a project or
+  engine, and the folders directly inside a project's `Content`. A `<folder>.fabdl-partial`
+  next to them shows as an unfinished download.
+- **Updates:** **Check for updates**, and `fabdl outdated` for a project or engine, compare each
+  record with Fab's current build, one request per record.
 
 ## Downloading from Fab
 

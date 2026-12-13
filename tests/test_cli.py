@@ -69,7 +69,7 @@ class MainTests(unittest.TestCase):
             code, output, _ = self._main("outdated", "--project", str(uproject))
 
         self.assertEqual(code, 0)
-        self.assertEqual(output.strip(), "Game has no plugins installed by fabdl.")
+        self.assertEqual(output.strip(), "Game has nothing installed by fabdl.")
 
     def test_outdated_for_an_engine(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -78,7 +78,7 @@ class MainTests(unittest.TestCase):
             code, output, _ = self._main("outdated", "--engine-dir", temp)
 
         self.assertEqual(code, 0)
-        self.assertEqual(output.strip(), "The UE_5.3 engine has no plugins installed by fabdl.")
+        self.assertEqual(output.strip(), "The UE_5.3 engine has nothing installed by fabdl.")
 
     def test_ctrl_c_during_a_download_says_how_to_continue(self):
         with tempfile.TemporaryDirectory() as temp, \

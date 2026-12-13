@@ -12,7 +12,7 @@ from typing import Callable, Sequence, TypeVar
 from . import auth, workflow
 from .auth import Session, SessionStore
 from .fab import LibraryItem, find_items, normalize_engine_version
-from .install import PluginTarget, installed_plugins
+from .install import PluginTarget, installed_plugins, project_builds
 from .manifest import Manifest
 from .net import HttpClient
 from .project import Engine, Project, engine_from_folder, load_project
@@ -66,7 +66,7 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--platform", default="Windows", help="build platform (default: Windows)")
     install.set_defaults(handler=_install)
 
-    outdated = commands.add_parser("outdated", help="check the plugins installed by fabdl for updates")
+    outdated = commands.add_parser("outdated", help="check the plugins and asset packs installed by fabdl for updates")
     _add_target_arguments(outdated)
     outdated.set_defaults(handler=_outdated)
 
@@ -106,7 +106,7 @@ def _download(args: argparse.Namespace) -> None:
 
     try:
         paths = workflow.download_item(
-            http, session, item, version, out_dir,
+            http, session, item, version, engine, out_dir,
             platform=args.platform, on_manifest=announce, report=_report_progress,
         )
     except KeyboardInterrupt:
@@ -153,13 +153,13 @@ def _install(args: argparse.Namespace) -> None:
 def _outdated(args: argparse.Namespace) -> None:
     project, engine = _target(args)
     target = PluginTarget.for_project(project) if project else PluginTarget.for_engine(engine)
-    plugins = installed_plugins(target.plugins_dir)
-    if not plugins:
-        print(f"{target.name[0].upper()}{target.name[1:]} has no plugins installed by fabdl.")
+    builds = project_builds(project) if project else installed_plugins(target.plugins_dir)
+    if not builds:
+        print(f"{target.name[0].upper()}{target.name[1:]} has nothing installed by fabdl.")
         return
     http = HttpClient()
     session, items = _unreal_library(http)
-    for status in workflow.check_updates(http, session, [plugin.record for plugin in plugins], items):
+    for status in workflow.check_updates(http, session, [build.record for build in builds], items):
         print(f"{status.record.title} ({status.record.engine_version}): {status.describe()}")
 
 

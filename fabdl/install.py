@@ -1,46 +1,23 @@
 # Copyright (C) 2026 Fobal - https://github.com/Fobal/fab-downloader
 # SPDX-License-Identifier: GPL-3.0-only
-"""Install downloads into a project or engine, and record which Fab build each plugin is."""
+"""Install downloads into a project or engine, and record which Fab build each one is."""
 
 from __future__ import annotations
 
 import json
 import os
 import shutil
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
 from .project import Engine, Project
-
-RECORD_FILE = ".fabdl.json"
+from .records import RECORD_FILE, BuildRecord, PlacedBuild, read_records, records_in_subfolders, with_record, write_records
 
 
 class InstallError(Exception):
     """The download could not be installed."""
-
-
-@dataclass(frozen=True)
-class InstallRecord:
-    """Saved in the installed plugin's folder so updates can be checked later."""
-
-    asset_id: str
-    namespace: str
-    artifact_id: str
-    title: str
-    engine_version: str
-    build_version: str
-    platform: str
-    installed_at: str
-
-    def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
-
-    @classmethod
-    def from_json(cls, text: str) -> InstallRecord:
-        data = json.loads(text)
-        return cls(**{field.name: str(data[field.name]) for field in fields(cls)})
 
 
 @dataclass(frozen=True)
@@ -82,15 +59,9 @@ class PluginTarget:
 
 
 @dataclass(frozen=True)
-class InstalledPlugin:
-    folder: Path
-    record: InstallRecord
-
-
-@dataclass(frozen=True)
 class InstallResult:
     target: PluginTarget
-    plugin: InstalledPlugin
+    plugin: PlacedBuild
     backup: Path | None  # Where the replaced copy was moved.
     removed_binaries: bool  # Prebuilt Binaries and Intermediate were dropped for a source-built engine.
     enabled: bool  # Whether the plugin loads without being enabled in Edit > Plugins.
@@ -113,19 +84,17 @@ def plugin_folders(root: Path) -> Iterator[Path]:
             yield Path(folder)
 
 
-def installed_plugins(plugins_dir: Path) -> list[InstalledPlugin]:
+def installed_plugins(plugins_dir: Path) -> list[PlacedBuild]:
     """The plugins under plugins_dir that this tool installed."""
-    plugins = []
-    for folder in plugin_folders(plugins_dir):
-        try:
-            record = InstallRecord.from_json((folder / RECORD_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            continue  # Not installed by this tool, or the record is damaged.
-        plugins.append(InstalledPlugin(folder, record))
-    return plugins
+    return [PlacedBuild(folder, record) for folder in plugin_folders(plugins_dir) for record in read_records(folder)]
 
 
-def install_plugin(download_dir: Path, target: PluginTarget, record: InstallRecord) -> InstallResult:
+def project_builds(project: Project) -> list[PlacedBuild]:
+    """The plugins and asset packs this tool added to the project."""
+    return installed_plugins(project.plugins_dir) + records_in_subfolders(project.root / "Content")
+
+
+def install_plugin(download_dir: Path, target: PluginTarget, record: BuildRecord) -> InstallResult:
     """Move the plugin in download_dir into the target's plugins folder.
 
     A plugin already installed with the same name is replaced where it is, and the old copy is
@@ -156,7 +125,7 @@ def install_plugin(download_dir: Path, target: PluginTarget, record: InstallReco
     if removed_binaries:
         for folder_name in ("Binaries", "Intermediate"):
             shutil.rmtree(source / folder_name, ignore_errors=True)
-    (source / RECORD_FILE).write_text(record.to_json(), encoding="utf-8")
+    write_records(source, [record])
 
     backup = None
     if destination.exists():
@@ -176,7 +145,7 @@ def install_plugin(download_dir: Path, target: PluginTarget, record: InstallReco
             os.rename(backup, destination)
         raise InstallError(f"Could not install {name} into {destination}: {error}") from None
     enabled = is_enabled(target, destination / descriptors[0].name)
-    return InstallResult(target, InstalledPlugin(destination, record), backup, removed_binaries, enabled)
+    return InstallResult(target, PlacedBuild(destination, record), backup, removed_binaries, enabled)
 
 
 def is_enabled(target: PluginTarget, descriptor: Path) -> bool:
@@ -196,21 +165,26 @@ def is_enabled(target: PluginTarget, descriptor: Path) -> bool:
     return enabled_by_default is not False
 
 
-def add_content(download_dir: Path, project: Project) -> ContentResult:
+def add_content(download_dir: Path, project: Project, record: BuildRecord) -> ContentResult:
     """Merge an asset pack's Content folder into the project's, like the launcher's Add to Project.
 
     Files the project already has are moved to Saved/ContentBackups first. If a move fails, for
-    example because the Unreal Editor has the file open, every change is undone.
+    example because the Unreal Editor has the file open, every change is undone. Each top-level
+    folder of the pack gets the record, alongside those of other packs that share the folder.
     """
     if next(download_dir.rglob("*.uproject"), None):
         raise InstallError("This is a complete project, not an asset pack. Use Download and open it in Unreal.")
     content = _shallowest_folder(download_dir, "content")
     if content is None:
         raise InstallError("The download has no plugin and no Content folder. Use Download instead.")
+    content_dir = project.root / "Content"
+    for folder in (path for path in content.iterdir() if path.is_dir()):
+        # Written into the download, so the record is moved, backed up and undone with the pack's files.
+        write_records(folder, with_record(read_records(content_dir / folder.name), record))
     files = [path for path in content.rglob("*") if path.is_file()]
     skipped = sum(1 for path in download_dir.rglob("*") if path.is_file()) - len(files)
+    added = sum(1 for path in files if path.name != RECORD_FILE)
     relatives = [path.relative_to(content) for path in files]
-    content_dir = project.root / "Content"
     backup_dir = _unused_path(project.root / "Saved" / "ContentBackups" / f"{datetime.now():%Y%m%d-%H%M%S}")
 
     backed_up: list[Path] = []
@@ -233,7 +207,7 @@ def add_content(download_dir: Path, project: Project) -> ContentResult:
             "Close the Unreal Editor and try again."
         ) from None
     folders = sorted({content_dir / relative.parts[0] for relative in relatives})
-    return ContentResult(project, folders, len(files), backup_dir if backed_up else None, skipped)
+    return ContentResult(project, folders, added, backup_dir if backed_up else None, skipped)
 
 
 def _move(source: Path, destination: Path) -> None:

@@ -12,9 +12,10 @@ from fabdl import download
 from fabdl.auth import Session
 from fabdl.download import DownloadCancelled, DownloadError
 from fabdl.fab import DownloadSource, LibraryItem, ProjectVersion
-from fabdl.install import RECORD_FILE, InstallError, InstallRecord, installed_plugins
+from fabdl.install import InstallError, installed_plugins
 from fabdl.manifest import ChunkInfo, chunk_path
 from fabdl.project import load_project, read_engine
+from fabdl.records import BuildRecord, read_records
 from fabdl.workflow import (
     UpdateStatus,
     check_updates,
@@ -26,6 +27,7 @@ from fabdl.workflow import (
     output_folder,
     folders_with_plugins,
     safe_folder_name,
+    unfinished_downloads,
     unreal_library,
 )
 
@@ -94,13 +96,24 @@ class DownloadAndInstallTests(unittest.TestCase):
         announced = []
 
         paths = download_item(
-            http, SESSION, ITEM, ITEM.project_versions[0], out, on_manifest=lambda m: announced.append(m.build_version)
+            http, SESSION, ITEM, ITEM.project_versions[0], "UE_5.3", out,
+            on_manifest=lambda m: announced.append(m.build_version),
         )
 
         self.assertEqual((out / "FlowGraph" / "Source" / "A.cpp").read_bytes(), b"code")
         self.assertEqual(folders_with_plugins(paths), [out / "FlowGraph"])
         self.assertEqual(announced, ["2.0"])
         self.assertNotIn(f"GET {CHUNK_URL.replace('https://up/', 'https://down/')}", http.requests)
+        [record] = read_records(out)
+        self.assertEqual((record.asset_id, record.engine_version, record.build_version), ("asset1", "UE_5.3", "1.4.0-5.3"))
+
+    def test_a_download_whose_record_cannot_be_written_still_succeeds(self):
+        out = self.root / "out"
+
+        with mock.patch("fabdl.workflow.write_records", side_effect=OSError("disk full")):
+            download_item(_cdn(PLUGIN_FILES), SESSION, ITEM, ITEM.project_versions[0], "UE_5.3", out)
+
+        self.assertEqual((out / "FlowGraph" / "Source" / "A.cpp").read_bytes(), b"code")
 
     def test_adds_a_plugin_to_the_project_and_records_the_build(self):
         project = load_project(make_project(self.root / "engine"))
@@ -114,7 +127,7 @@ class DownloadAndInstallTests(unittest.TestCase):
         folder = project.plugins_dir / "FlowGraph"
         self.assertEqual(result.plugin.folder, folder)
         self.assertEqual((folder / "Source" / "A.cpp").read_bytes(), b"code")
-        record = InstallRecord.from_json((folder / RECORD_FILE).read_text())
+        [record] = read_records(folder)
         self.assertEqual(
             (record.asset_id, record.namespace, record.artifact_id, record.engine_version, record.build_version),
             ("asset1", "ns1", "art53", "UE_5.3", "1.4.0-5.3"),
@@ -138,6 +151,8 @@ class DownloadAndInstallTests(unittest.TestCase):
         self.assertFalse(project.plugins_dir.exists())
         self.assertFalse((project.root / "Saved" / "fabdl").exists())
         self.assertEqual(result_lines(result), [f"Added 1 file to {project.root / 'Content'} (RockPack)"])
+        [record] = read_records(rock.parent)
+        self.assertEqual((record.asset_id, record.engine_version), ("asset1", "UE_5.3"))
 
     def test_installs_a_plugin_into_an_engine(self):
         engine_root = self.root / "engine"
@@ -196,7 +211,7 @@ class DownloadAndInstallTests(unittest.TestCase):
 
 class CheckUpdatesTests(unittest.TestCase):
     def _record(self, asset_id="asset1", artifact_id="art53", build_version="1.0", engine_version="UE_5.3"):
-        return InstallRecord(asset_id, "ns1", artifact_id, "Flow", engine_version, build_version, "Windows", "")
+        return BuildRecord(asset_id, "ns1", artifact_id, "Flow", engine_version, build_version, "Windows", "")
 
     def _answer(self, build_version):
         return (200, {"downloadInfo": [{
@@ -213,6 +228,14 @@ class CheckUpdatesTests(unittest.TestCase):
 
         self.assertEqual([s.describe() for s in statuses], ["up to date", "update available"])
         self.assertEqual(statuses[1].latest_build_version, "1.1")
+
+    def test_asks_once_for_a_record_found_in_several_folders(self):
+        http = FakeHttp(self._answer("1.0"))
+
+        statuses = check_updates(http, SESSION, [self._record(), self._record()], [ITEM])
+
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(len(http.requests), 1)
 
     def test_a_new_artifact_is_an_update(self):
         status = check_updates(FakeHttp(self._answer("1.0")), SESSION, [self._record(artifact_id="old")], [ITEM])[0]
@@ -263,6 +286,15 @@ class HelperTests(unittest.TestCase):
 
     def test_output_folder(self):
         self.assertEqual(output_folder(Path("G:/Downloads"), ITEM, "UE_5.3"), Path("G:/Downloads/Flow_ Graph UE_5.3"))
+
+    def test_unfinished_downloads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            (parent / "Flow_ Graph UE_5.3.fabdl-partial").mkdir()
+            (parent / "Flow_ Graph UE_5.4").mkdir()
+
+            self.assertEqual(unfinished_downloads(parent), {"Flow_ Graph UE_5.3"})
+            self.assertEqual(unfinished_downloads(parent / "Missing"), set())
 
     def test_safe_folder_name(self):
         self.assertEqual(safe_folder_name('Flow: "Graph" UE_5.3'), "Flow_ _Graph_ UE_5.3")

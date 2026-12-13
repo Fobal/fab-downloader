@@ -8,21 +8,21 @@ from unittest import mock
 
 from fabdl import install as install_module
 from fabdl.install import (
-    RECORD_FILE,
     InstallError,
-    InstallRecord,
     PluginTarget,
     add_content,
     install_plugin,
     installed_plugins,
     is_enabled,
     plugin_folders,
+    project_builds,
 )
 from fabdl.project import load_project, read_engine
+from fabdl.records import RECORD_FILE, BuildRecord, read_records, write_records
 
 from .fakes import make_plugin, make_project
 
-RECORD = InstallRecord("asset1", "ns1", "art53", "Flow Graph", "UE_5.3", "1.0+build", "Windows", "2026-10-29T12:00:00+00:00")
+RECORD = BuildRecord("asset1", "ns1", "art53", "Flow Graph", "UE_5.3", "1.0+build", "Windows", "2026-10-29T12:00:00+00:00")
 
 
 class InstallTestCase(unittest.TestCase):
@@ -56,7 +56,7 @@ class ProjectPluginTests(InstallTestCase):
         self.assertTrue(result.removed_binaries)
         self.assertIsNone(result.backup)
         self.assertTrue(result.enabled)
-        self.assertEqual(InstallRecord.from_json((folder / RECORD_FILE).read_text()), RECORD)
+        self.assertEqual(read_records(folder), [RECORD])
 
     def test_keeps_prebuilt_folders_for_installed_engines(self):
         _, target = self._target(installed_engine=True)
@@ -213,18 +213,33 @@ class AddContentTests(InstallTestCase):
         self._pack("Content")
         (self.download / "manifest.txt").write_text("outside Content")
 
-        result = add_content(self.download, project)
+        result = add_content(self.download, project, RECORD)
 
         content = project.root / "Content"
         self.assertEqual((content / "RockPack" / "Meshes" / "Rock.uasset").read_text(), "new rock")
         self.assertEqual(result.folders, [content / "RockPack"])
-        self.assertEqual((result.file_count, result.skipped, result.backup), (2, 1, None))
+        self.assertEqual((result.file_count, result.skipped, result.backup), (2, 1, None), "the record is not counted")
+        self.assertEqual(read_records(content / "RockPack"), [RECORD])
+
+    def test_keeps_the_records_of_other_packs_in_a_shared_folder(self):
+        project = self._project()
+        shared = project.root / "Content" / "RockPack"
+        shared.mkdir(parents=True)
+        other = BuildRecord("asset2", "ns2", "art2", "Trees", "UE_5.3", "1", "Windows", "")
+        older = BuildRecord("asset1", "ns1", "art52", "Flow Graph", "UE_5.2", "0.9", "Windows", "")
+        write_records(shared, [other, older])
+        self._pack("Content")
+
+        result = add_content(self.download, project, RECORD)
+
+        self.assertEqual(read_records(shared), [other, RECORD], "the item's older record is replaced")
+        self.assertEqual(read_records(result.backup / "RockPack"), [other, older])
 
     def test_finds_content_one_level_down(self):
         project = self._project()
         self._pack("RockPack/Content")
 
-        add_content(self.download, project)
+        add_content(self.download, project, RECORD)
 
         self.assertTrue((project.root / "Content" / "RockPack" / "Map.umap").is_file())
 
@@ -236,7 +251,7 @@ class AddContentTests(InstallTestCase):
         (project.root / "Content" / "Mine.uasset").write_text("untouched")
         self._pack("Content")
 
-        result = add_content(self.download, project)
+        result = add_content(self.download, project, RECORD)
 
         self.assertEqual(existing.read_text(), "map")
         self.assertEqual((result.backup / "RockPack" / "Map.umap").read_text(), "my edits")
@@ -253,13 +268,13 @@ class AddContentTests(InstallTestCase):
 
         def flaky_replace(source, destination):
             calls.append(source)
-            if len(calls) == 3:  # After the backup and one new file.
+            if len(calls) == 4:  # After the record, the backup and one new file.
                 raise PermissionError("locked by the editor")
             real_replace(source, destination)
 
         with mock.patch.object(install_module.os, "replace", side_effect=flaky_replace):
             with self.assertRaisesRegex(InstallError, "Nothing was changed"):
-                add_content(self.download, project)
+                add_content(self.download, project, RECORD)
 
         self.assertEqual(existing.read_text(), "my edits")
         self.assertEqual(
@@ -274,19 +289,19 @@ class AddContentTests(InstallTestCase):
         (self.download / "Sample" / "Content").mkdir()
 
         with self.assertRaisesRegex(InstallError, "complete project"):
-            add_content(self.download, project)
+            add_content(self.download, project, RECORD)
 
         other = self.root / "other"
         (other / "Docs").mkdir(parents=True)
         with self.assertRaisesRegex(InstallError, "no plugin and no Content folder"):
-            add_content(other, project)
+            add_content(other, project, RECORD)
 
 
 class InstalledPluginsTests(InstallTestCase):
     def test_lists_only_plugins_with_a_record(self):
         project = self._project()
         tracked = make_plugin(project.plugins_dir / "Marketplace" / "FlowGraph", "FlowGraph")
-        (tracked / RECORD_FILE).write_text(RECORD.to_json())
+        write_records(tracked, [RECORD])
         make_plugin(project.plugins_dir / "Manual", "Manual")
         damaged = make_plugin(project.plugins_dir / "Damaged", "Damaged")
         (damaged / RECORD_FILE).write_text("{}")
@@ -303,6 +318,20 @@ class InstalledPluginsTests(InstallTestCase):
 
     def test_a_missing_folder_has_no_plugins(self):
         self.assertEqual(installed_plugins(self.root / "Missing"), [])
+
+    def test_project_builds_include_plugins_and_asset_packs(self):
+        project = self._project()
+        plugin = make_plugin(project.plugins_dir / "FlowGraph", "FlowGraph")
+        write_records(plugin, [RECORD])
+        pack = project.root / "Content" / "RockPack"
+        pack.mkdir(parents=True)
+        pack_record = BuildRecord("asset2", "ns2", "art2", "Rocks", "UE_5.3", "1", "Windows", "")
+        write_records(pack, [pack_record])
+        (project.root / "Content" / "Mine").mkdir()
+
+        builds = project_builds(project)
+
+        self.assertEqual([(b.folder, b.record) for b in builds], [(plugin, RECORD), (pack, pack_record)])
 
 
 if __name__ == "__main__":
