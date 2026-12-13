@@ -39,6 +39,7 @@ class LibraryItem:
     title: str
     distribution_method: str
     project_versions: tuple[ProjectVersion, ...]
+    seller: str = ""
 
     @property
     def engine_versions(self) -> list[str]:
@@ -87,6 +88,7 @@ def parse_library_item(raw: dict) -> LibraryItem:
         title=raw.get("title") or raw["assetId"],
         distribution_method=raw.get("distributionMethod") or "",
         project_versions=versions,
+        seller=raw.get("seller") or "",
     )
 
 
